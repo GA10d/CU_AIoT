@@ -1,0 +1,4 @@
+models/
+recordings/
+tests/.cache/
+__pycache__/

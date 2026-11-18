@@ -1,0 +1,5 @@
+mediapipe>=0.10.20
+coremltools>=8.0
+opencv-python
+numpy
+PySide6
