@@ -1,0 +1,141 @@
+# ASL 单词识别服务器（部署到 GCP）
+
+整体分工：
+
+```
+树莓派：摄像头 → MediaPipe Holistic → 关键点 (T, 543, 3) ──HTTP──┐
+                                                               ▼
+GCP 虚拟机：本目录的 Flask 服务 → 切分手势 → 单词模型（TFLite，250 词）→ 结果
+                                                               │
+Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示收到的骨骼和识别结果
+```
+
+- **给树莓派端的接口说明在 [API.md](API.md)**：关键点格式、三种发送方式和示例代码。
+- 模型是 Kaggle ISLR 比赛第一名的单词模型（[sign/kaggle-asl-signs-1st-place](https://huggingface.co/sign/kaggle-asl-signs-1st-place)，MIT 许可）。
+  - 输入就是原始关键点，预处理已经内置在模型里。
+  - 只依赖 numpy、ai-edge-litert 和 Flask，**Linux 上可以直接跑**，不需要 GPU。
+  - 单次推理约 10 ms。
+- 字母拼写模式没有放进来，因为那个模型只有 Core ML 版本，只能在 Mac 上跑。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `app.py` | Flask 服务：`/predict`、`/segment`、`/stream`、`/monitor/*` |
+| `word_model.py` | 单词模型推理（TFLite） |
+| `segmentation.py` | 按"手放下"自动切分手势，并重采样到 30 fps |
+| `landmarks.py` | 关键点布局，检查输入格式 |
+| `monitor.py` | 在内存里记录收到的帧和结果，给 Mac 监视器读取 |
+| `download_model.py` | 下载模型到 `models/`（约 11 MB） |
+| `setup_vm.sh` | 在虚拟机上一键安装、自检，可选安装成系统服务 |
+| `test_server.py` | 自检，不需要联网 |
+| `client_example.py` | 客户端示例，只依赖 numpy。树莓派端可以直接 import |
+| `simulate_pi.py` | 假装自己是树莓派，把样例关键点按真实速度发给服务器。树莓派端还没做好时，可以用它测服务器和监视器 |
+| `samples/` | 测试用的关键点样例，见下面 |
+
+`samples/`：
+- `hello.npy`、`thankyou.npy`、`dog.npy`：各一个手势，从 WLASL 视频提取。
+- `demo_sentence.npz`：`demo.MOV` 前 14.5 秒（30 fps，带时间戳），依次是 THANK YOU、SORRY、YES、NO、GOOD。其中 SORRY 和 GOOD 不在词表里，服务器会分别给出 bath（56%）和 thank you（78%）。
+
+## 部署步骤
+
+### 1. 准备虚拟机
+
+**用个人 Gmail 账号下的 GCP 项目**。columbia.edu 组织下的项目禁止虚拟机使用外网 IP，树莓派会连不上。Lab 6 就是在这上面卡住的。
+
+- **可以直接用 Lab 6 的 `lab6-server`**：Lab 6 用的是 5000 端口，这里用 8000，两者不冲突。
+- **或者新建一台**：e2-small 就够了，系统选 Ubuntu 24.04（Python 3.12）。Ubuntu 22.04 自带 Python 3.10 也能用，但 ai-edge-litert 已经提示下个版本会停止支持 3.10。
+
+### 2. 开放 8000 端口
+
+在 Mac 上，或者在 Cloud Shell 里运行：
+
+```bash
+gcloud compute firewall-rules create allow-asl-8000 --allow=tcp:8000 --source-ranges=0.0.0.0/0 --target-tags=asl-server
+```
+
+```bash
+gcloud compute instances add-tags <VM 名> --tags=asl-server --zone=<区域>
+```
+
+### 3. 上传代码并安装
+
+在 Mac 上 `final project` 目录里运行：
+
+```bash
+gcloud compute scp --recurse "gcp assets" <VM 名>:~/asl-server --zone=<区域>
+```
+
+也可以把仓库 push 之后在虚拟机上 `git clone`。`models/` 不进 git，安装脚本会自己下载。
+
+然后 SSH 到虚拟机：
+
+```bash
+cd ~/asl-server && bash setup_vm.sh --service
+```
+
+脚本会做这些事：
+1. 建立 venv 并安装依赖；
+2. 下载模型；
+3. 运行 `test_server.py` 自检，全部 PASS 才继续；
+4. 用 gunicorn 把服务装成 systemd 服务 `asl-word`，开机自动启动，崩溃后自动重启。
+
+Lab 6 那种重启虚拟机后要手动开 screen 的问题，这里没有。
+
+常用命令：
+
+```bash
+sudo systemctl status asl-word
+```
+
+```bash
+journalctl -u asl-word -f
+```
+
+```bash
+sudo systemctl restart asl-word
+```
+
+不想装成服务的话，跑 `bash setup_vm.sh`（不加 `--service`），之后手动运行 `source venv/bin/activate && python app.py`。
+
+### 4. 在 Mac 上测试
+
+```bash
+curl http://<VM IP>:8000/health
+```
+
+```bash
+python simulate_pi.py --server http://<VM IP>:8000
+```
+
+```bash
+python simulate_pi.py --server http://<VM IP>:8000 --mode predict
+```
+
+同时打开 `../mac gui/monitor_gui.py`，就能看到骨骼和识别结果。
+
+**外网 IP 会变**：虚拟机停机再启动后，临时 IP 会换。可以把它升级成静态 IP：
+
+```bash
+gcloud compute addresses create asl-ip --addresses=<当前 IP> --region=<地区>
+```
+
+## 本地运行
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+python download_model.py && python test_server.py && python app.py
+```
+
+## 注意
+
+- **gunicorn 只能开 1 个进程**（`-w 1 --threads 8`，`setup_vm.sh` 已经这样配置）。实时流的状态和监视数据都存在进程内存里，多进程会互相看不到。模型推理本身有锁，多线程是安全的。
+- 监视接口 `/monitor/*` 没有鉴权，知道 IP 的人都能看到关键点。课程演示没问题；如果要长期开着，建议在防火墙规则的 `--source-ranges` 里只放行自己的 IP。
+- 已验证的范围：
+  - 自检在干净的 Python 3.10 venv 里全部通过，覆盖 `/predict`、`/segment`、`/stream`、监视接口和错误输入；
+  - gunicorn 加 HTTP 客户端在本机跑通；
+  - Mac 监视器能实时显示 `simulate_pi.py` 发来的流和单次上传。
+  - **还没有在真正的 GCP 虚拟机上跑过。**
