@@ -304,6 +304,18 @@ def trim_to_hands(frames: list[LandmarkFrame], pad: int = 5) -> list[LandmarkFra
     return frames[max(0, idx[0] - pad): idx[-1] + pad + 1]
 
 
+def trim_array_to_hands(arr: np.ndarray, pad: int = 5) -> np.ndarray:
+    """Array version of trim_to_hands: (T, 543, 3) -> span where a hand is visible."""
+    if len(arr) == 0:
+        return arr
+    hand = (np.isfinite(arr[:, LEFT_HAND]).any(axis=(1, 2))
+            | np.isfinite(arr[:, RIGHT_HAND]).any(axis=(1, 2)))
+    idx = np.flatnonzero(hand)
+    if len(idx) == 0:
+        return arr[:0]
+    return arr[max(0, idx[0] - pad): idx[-1] + pad + 1]
+
+
 def load_landmarks(path: str | Path) -> np.ndarray:
     """Video file (runs MediaPipe) or saved recordings/*_landmarks.npy -> (T, 543, 3),
     trimmed to the span where a hand is visible."""

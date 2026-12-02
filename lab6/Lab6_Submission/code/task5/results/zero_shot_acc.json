@@ -1,0 +1,24 @@
+{
+  "accuracy": 0.11231761112996268,
+  "n": 2947,
+  "channels": "acc",
+  "seconds": 333.82174083300015,
+  "device": "cpu",
+  "question": "What is the current activity?",
+  "options": [
+    "The person is walking.",
+    "The person is walking upstairs.",
+    "The person is walking downstairs.",
+    "The person is sitting.",
+    "The person is standing.",
+    "The person is laying."
+  ],
+  "pred_counts": {
+    "WALKING": 0,
+    "WALKING_UPSTAIRS": 0,
+    "WALKING_DOWNSTAIRS": 1256,
+    "SITTING": 1691,
+    "STANDING": 0,
+    "LAYING": 0
+  }
+}

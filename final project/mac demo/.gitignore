@@ -1,4 +1,7 @@
 models/
 recordings/
+segments/
+*.MOV
+*.mov
 tests/.cache/
 __pycache__/

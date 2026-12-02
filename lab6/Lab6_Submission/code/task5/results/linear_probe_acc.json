@@ -1,0 +1,11 @@
+{
+  "zero_shot_accuracy": null,
+  "untrained_head_accuracy": 0.22463522851467133,
+  "trained_head_accuracy": 0.6257210969924927,
+  "shots_per_class": 10,
+  "epochs": 100,
+  "lr": 0.001,
+  "seed": 0,
+  "channels": "acc",
+  "embedding_seconds": 320.1046557499999
+}

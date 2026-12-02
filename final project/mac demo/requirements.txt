@@ -3,3 +3,4 @@ coremltools>=8.0
 opencv-python
 numpy
 PySide6
+ai-edge-litert

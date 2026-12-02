@@ -85,9 +85,26 @@ P(WALKING\_UPSTAIRS) & 0.001 \\
 \label{tab:esp32-example}
 \end{table}
 
-% Optional: add a photo of the OLED or a screenshot of the /predictions page.
-% \begin{figure}[h]
-%     \centering
-%     \includegraphics[width=0.7\linewidth]{oled_prediction.jpg}
-%     \caption{Predicted activity displayed on the ESP32 OLED}
-% \end{figure}
+Table~\ref{tab:prediction-log} lists three later runs from the server log in which STANDING was selected as the true label on the device. One run was classified correctly and two were classified as SITTING. The sample is too small to estimate accuracy on ESP32 data, but in the UCI HAR training set the two postures have similar mean x-axis acceleration (1.00 g for standing and 0.95 g for sitting), which may contribute to this confusion. Figure~\ref{fig:oled} shows the OLED after the correct run.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lllrr}
+\toprule
+Time (UTC) & True label & Predicted & Confidence & Inference \\
+\midrule
+20:10:09 & STANDING & SITTING & 0.473 & 963 ms \\
+20:10:31 & STANDING & SITTING & 0.399 & 928 ms \\
+20:10:55 & STANDING & STANDING & 0.583 & 932 ms \\
+\bottomrule
+\end{tabular}
+\caption{Server prediction log from ESP32 runs on November 9, 2026}
+\label{tab:prediction-log}
+\end{table}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.7\linewidth]{oled_prediction.jpg}
+    \caption{Prediction returned by the cloud server and displayed on the ESP32 OLED}
+    \label{fig:oled}
+\end{figure}
