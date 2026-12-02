@@ -1,12 +1,12 @@
 """Example client for the Raspberry Pi side. Only needs numpy (no requests, no Flask).
 
-    python client_example.py samples/thankyou.npy --server http://<VM IP>:8000
-    python client_example.py samples/demo_sentence.npz --server http://<VM IP>:8000 --segment
+    python client_example.py samples/thankyou.npy --server http://<VM IP>:5000
+    python client_example.py samples/demo_sentence.npz --server http://<VM IP>:5000 --segment
 
 In your own code:
 
     from client_example import predict
-    result = predict(landmarks, fps=30, server="http://<VM IP>:8000")   # landmarks: (T, 543, 3)
+    result = predict(landmarks, fps=30, server="http://<VM IP>:5000")   # landmarks: (T, 543, 3)
     print(result["label"], result["prob"])
 """
 
@@ -19,7 +19,7 @@ import urllib.request
 
 import numpy as np
 
-DEFAULT_SERVER = "http://localhost:8000"
+DEFAULT_SERVER = "http://localhost:5000"
 
 
 def _post_npy(url: str, payload: bytes, timeout: float) -> dict:
@@ -63,7 +63,7 @@ def segment(landmarks: np.ndarray, fps: float = 30.0, timestamps: np.ndarray | N
 class StreamClient:
     """Live mode: send frames as they are captured; the server cuts the signs.
 
-        sc = StreamClient("http://<VM IP>:8000", device="pi1")
+        sc = StreamClient("http://<VM IP>:5000", device="pi1")
         for each captured frame:
             sc.add(points, t)              # points (543, 3), t = time.time() or camera time
             ...                            # add() uploads every `chunk` frames

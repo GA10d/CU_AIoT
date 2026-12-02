@@ -11,7 +11,7 @@
 
 ```bash
 pip install -r requirements.txt      # 或者直接用 mac demo 的 asl-demo 环境，已经装好了
-python monitor_gui.py http://<VM IP>:8000
+python monitor_gui.py http://<VM IP>:5000
 ```
 
 服务器地址会被记住，下次直接 `python monitor_gui.py` 就行。也可以在窗口顶部修改地址，然后点「连接」。
@@ -27,6 +27,8 @@ python monitor_gui.py http://<VM IP>:8000
 | 顶部选项 | 画面比例（要和树莓派摄像头一致，比如 640×480 选 4:3）、镜像显示（默认打开，像照镜子）、显示脸部 |
 
 - 实时流（`/stream`）：骨骼会跟着树莓派的画面动，延迟大约是上传间隔加上网络往返时间。每个手势在手放下后约 0.25 秒出结果。
+  - 网络卡顿造成积压时，落后超过 0.3 秒就用 2 倍速追上，落后超过 1.5 秒就直接跳帧。
+  - 连 GCP 实测，画面比收到的最新帧平均落后约 0.13 秒，最多约 0.33 秒。
 - 单次上传（`/predict`、`/segment`）：一个手势的帧是一次性到达的，GUI 会按原速回放一遍，回放到这个手势结束时才显示结果，所以骨骼和结果是对得上的。
 - 刚连接时，会把服务器上最近 20 条结果放进历史列表，但不会放进字幕条。
 
@@ -45,14 +47,16 @@ GUI 每 0.1 秒轮询一次服务器：
 
 ## 本地试用（不需要 GCP）
 
+Mac 的 5000 端口被「隔空播放接收器」占用了，所以本地用 5050：
+
 ```bash
-cd "../gcp assets" && python app.py                 # 终端 1：本地服务器
+cd "../gcp assets" && PORT=5050 python app.py       # 终端 1：本地服务器
 ```
 
 ```bash
-python monitor_gui.py http://localhost:8000         # 终端 2：GUI
+python monitor_gui.py http://localhost:5050         # 终端 2：GUI
 ```
 
 ```bash
-cd "../gcp assets" && python simulate_pi.py --loop  # 终端 3：假的树莓派，循环发送样例
+cd "../gcp assets" && python simulate_pi.py --loop --server http://localhost:5050  # 终端 3：假的树莓派
 ```

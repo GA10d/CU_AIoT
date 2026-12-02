@@ -3,7 +3,7 @@
 the recognition results.
 
     python monitor_gui.py                          # server address from the last run
-    python monitor_gui.py http://<VM IP>:8000
+    python monitor_gui.py http://<VM IP>:5000
 
 Data comes from the server's monitor feed (GET /monitor/frames and /monitor/results),
 so it shows whatever any client (the Raspberry Pi, simulate_pi.py, ...) sends.
@@ -29,10 +29,13 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout, 
 
 import skeleton as S
 
-DEFAULT_SERVER = "http://localhost:8000"
+DEFAULT_SERVER = "http://localhost:5000"
 POLL_INTERVAL = 0.1        # s between polls of the monitor feed
 MAX_QUEUE = 300            # frames (~10 s); older ones are dropped if playback falls behind
 MAX_STEP = 0.2             # s; longer gaps inside a clip are played as this
+CATCHUP_LAG = 0.3          # s behind schedule -> play at CATCHUP_SPEED until caught up
+CATCHUP_SPEED = 2.0
+SKIP_LAG = 1.5             # s behind schedule -> drop frames instead
 IDLE_AFTER = 2.0           # s without new frames -> "waiting" overlay
 RESULT_TIMEOUT = 5.0       # s; show a result even if its frames never play
 LOW_CONF = 0.5
@@ -429,9 +432,10 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         # playback state
-        self.queue: deque = deque()          # (clip, ts, landmarks)
+        self.queue: deque = deque()          # (clip, ts, landmarks, arrival wall time)
         self.cur_clip, self.cur_ts, self.due = -1, 0.0, 0.0
         self.clip_t0: dict[int, float] = {}  # first timestamp seen per clip
+        self.clip_wall: dict[int, float] = {}  # wall time that first frame arrived
         self.pending: list[tuple[float, dict]] = []   # results waiting for their frames
         self.words: list[tuple[str, bool]] = []
         self.partial: dict = {}
@@ -469,9 +473,11 @@ class MainWindow(QMainWindow):
 
     # --- data in ------------------------------------------------------------------------
     def _on_frames(self, clip, ts, lm):
+        now = time.time()
         for c, t, f in zip(clip.tolist(), ts.tolist(), lm):
             self.clip_t0.setdefault(c, t)
-            self.queue.append((c, t, f))
+            self.clip_wall.setdefault(c, now)
+            self.queue.append((c, t, f, now))
         while len(self.queue) > MAX_QUEUE:
             self.queue.popleft()
 
@@ -488,15 +494,28 @@ class MainWindow(QMainWindow):
         self.partial = partial
 
     # --- playback -----------------------------------------------------------------------
+    def _lag(self, clip: int, t: float, arrived: float, now: float) -> float:
+        """How far behind its natural schedule a frame is. The schedule is the clip's own
+        timing from when its first frame arrived, but never before the frame itself
+        arrived: a whole uploaded sign replays at 1x, a live stream stays near real time."""
+        target = max(arrived, self.clip_wall[clip] + (t - self.clip_t0[clip]))
+        return now - target
+
     def _tick(self):
         now = time.time()
         shown = None
         while self.queue:
-            clip, t, f = self.queue[0]
+            clip, t, f, arrived = self.queue[0]
+            lag = self._lag(clip, t, arrived, now)
+            if lag > SKIP_LAG and len(self.queue) > 1:    # far behind (network stall): skip
+                self.queue.popleft()
+                self.cur_clip, self.cur_ts, self.due = clip, t, now
+                continue
+            speed = CATCHUP_SPEED if lag > CATCHUP_LAG else 1.0
             if clip != self.cur_clip:
                 due = now                                   # new clip: start right away
             else:
-                due = self.due + min(max(t - self.cur_ts, 0.0), MAX_STEP)
+                due = self.due + min(max(t - self.cur_ts, 0.0), MAX_STEP) / speed
             if now < due:
                 break
             self.queue.popleft()

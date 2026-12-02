@@ -43,15 +43,15 @@ Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示收到的�
 
 **用个人 Gmail 账号下的 GCP 项目**。columbia.edu 组织下的项目禁止虚拟机使用外网 IP，树莓派会连不上。Lab 6 就是在这上面卡住的。
 
-- **可以直接用 Lab 6 的 `lab6-server`**：Lab 6 用的是 5000 端口，这里用 8000，两者不冲突。
+- **当前部署在 Lab 6 的 `lab6-server` 上**，用 5000 端口。这个端口和 Lab 6 的 Flask 是同一个，所以**两个不能同时运行**。要跑 Lab 6 的话，先 `sudo systemctl stop asl-word`。
 - **或者新建一台**：e2-small 就够了，系统选 Ubuntu 24.04（Python 3.12）。Ubuntu 22.04 自带 Python 3.10 也能用，但 ai-edge-litert 已经提示下个版本会停止支持 3.10。
 
-### 2. 开放 8000 端口
+### 2. 开放 5000 端口
 
-在 Mac 上，或者在 Cloud Shell 里运行：
+`lab6-server` 的防火墙在 Lab 6 时已经放行了 5000，这一步可以跳过。新虚拟机才需要在 Mac 或 Cloud Shell 里运行（没装 gcloud 的话，在控制台「VPC 网络 → 防火墙」里建同样的规则）：
 
 ```bash
-gcloud compute firewall-rules create allow-asl-8000 --allow=tcp:8000 --source-ranges=0.0.0.0/0 --target-tags=asl-server
+gcloud compute firewall-rules create allow-asl-5000 --allow=tcp:5000 --source-ranges=0.0.0.0/0 --target-tags=asl-server
 ```
 
 ```bash
@@ -101,15 +101,15 @@ sudo systemctl restart asl-word
 ### 4. 在 Mac 上测试
 
 ```bash
-curl http://<VM IP>:8000/health
+curl http://<VM IP>:5000/health
 ```
 
 ```bash
-python simulate_pi.py --server http://<VM IP>:8000
+python simulate_pi.py --server http://<VM IP>:5000
 ```
 
 ```bash
-python simulate_pi.py --server http://<VM IP>:8000 --mode predict
+python simulate_pi.py --server http://<VM IP>:5000 --mode predict
 ```
 
 同时打开 `../mac gui/monitor_gui.py`，就能看到骨骼和识别结果。
@@ -127,7 +127,13 @@ pip install -r requirements.txt
 ```
 
 ```bash
-python download_model.py && python test_server.py && python app.py
+python download_model.py && python test_server.py
+```
+
+在 Mac 上，5000 端口被系统的「隔空播放接收器」占用了，所以本地要换一个端口：
+
+```bash
+PORT=5050 python app.py
 ```
 
 ## 注意

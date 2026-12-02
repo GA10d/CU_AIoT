@@ -13,8 +13,8 @@ Endpoints (full spec in API.md):
     GET  /monitor/results?after=N every result since N (JSON)         } monitor GUI
 
 Run:
-    python app.py                                        # dev server on 0.0.0.0:8000
-    gunicorn -w 1 --threads 8 -b 0.0.0.0:8000 app:app    # production (setup_vm.sh)
+    python app.py                                        # dev server on 0.0.0.0:5000
+    gunicorn -w 1 --threads 8 -b 0.0.0.0:5000 app:app    # production (setup_vm.sh)
 Keep ONE worker process: the live streams and the monitor feed are held in memory.
 """
 
@@ -374,4 +374,4 @@ if __name__ == "__main__":
     import logging
     logging.basicConfig(level=logging.INFO)
     app.logger.setLevel(logging.INFO)
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)), threaded=True)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), threaded=True)

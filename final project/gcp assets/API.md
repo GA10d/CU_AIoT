@@ -58,7 +58,7 @@ def to_frame(result) -> np.ndarray:
 ```python
 from client_example import StreamClient
 
-sc = StreamClient("http://<VM IP>:8000", device="pi1", chunk=5)
+sc = StreamClient("http://<VM IP>:5000", device="pi1", chunk=5)
 while True:
     frame = to_frame(result)          # (543, 3)
     for r in sc.add(frame, time.time()):
@@ -77,7 +77,7 @@ sc.close()                            # 结束时调用，把正在比的那个�
 
 ```python
 from client_example import predict
-r = predict(landmarks, timestamps=ts, server="http://<VM IP>:8000", device="pi1")
+r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1")
 # r["word"], r["label"], r["prob"], r["top"], r["low_confidence"]
 ```
 

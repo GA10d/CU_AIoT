@@ -2,11 +2,11 @@
 # One-time setup of the ASL word recognition server on a GCP VM (Ubuntu 22.04/24.04, CPU).
 # Run from this folder:
 #   bash setup_vm.sh            # venv + model + self-test
-#   bash setup_vm.sh --service  # same, then install a systemd service on port 8000
+#   bash setup_vm.sh --service  # same, then install a systemd service on port 5000
 #                               # (starts on boot, restarts on crash)
 set -euo pipefail
 cd "$(dirname "$0")"
-PORT="${PORT:-8000}"
+PORT="${PORT:-5000}"
 
 sudo apt-get update -qq
 sudo apt-get install -y python3-venv >/dev/null

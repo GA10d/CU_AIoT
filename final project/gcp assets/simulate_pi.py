@@ -1,8 +1,8 @@
 """Pretend to be the Raspberry Pi: replay saved keypoints to the server in real time.
 Useful to test the server and the Mac monitor GUI before the Pi side is ready.
 
-    python simulate_pi.py --server http://<VM IP>:8000                 # live /stream
-    python simulate_pi.py --server http://<VM IP>:8000 --mode predict  # one upload per sign
+    python simulate_pi.py --server http://<VM IP>:5000                 # live /stream
+    python simulate_pi.py --server http://<VM IP>:5000 --mode predict  # one upload per sign
     python simulate_pi.py samples/demo_sentence.npz --loop             # repeat forever
 """
 
