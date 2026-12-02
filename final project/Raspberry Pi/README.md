@@ -1,20 +1,28 @@
-# 树莓派端：摄像头 → 关键点 → 上传到云
+# 树莓派端：摄像头 → 上传到云
 
 ```
-摄像头 → MediaPipe Holistic（本机）→ 每帧 543 个关键点 → 后台线程每 5 帧 POST /stream → GCP 服务器
-                                                                                         │
-                                       每个手势结束（手放下）后返回一个词 ◀───────────────┘
+默认（--extract cloud）：
+摄像头 → 640 px JPEG，15 fps → 后台线程每 0.2 秒 POST /stream_frames → GCP：MediaPipe 提取关键点 → 切分 → 识别
+                                                                                                    │
+                                              每个手势结束（手放下）后返回一个词 ◀───────────────────┘
+可选（--extract local）：
+摄像头 → MediaPipe Holistic（本机）→ 543 个关键点 → POST /stream → GCP：切分 → 识别
 ```
 
-- 只上传关键点（float16，约 3 KB/帧），不上传画面。
-- 手势切分和识别都在服务器上做（`../gcp assets`），本机只负责提取关键点。
-- 同一套代码能在 **Windows**（现在暂时用来代替树莓派）、**树莓派 OS 64 位**和 macOS 上运行。
+**为什么默认把关键点提取放到云上**：
+- 树莓派 4 跑 MediaPipe Holistic 只有 3–4 fps（[Nocera et al., Sensors 2024](https://pmc.ncbi.nlm.nih.gov/articles/PMC11244600)）。
+- 我们在 60 段 WLASL 视频上测过：帧率降到约 6 fps，准确率基本不变（首选 83%）；降到 3.6 fps，首选只剩 65%。
+- 换成单独的手部、脸部模型也省不了算力，而且脸不能去掉：没有脸部的点，首选会从 83% 掉到 47%。
+
+所以树莓派只负责拍照、压缩、上传，几乎没有负担。代价是要把画面传到服务器（服务器只在内存里处理，不保存），并且需要大约 2 Mbps 的上行带宽。
+
+同一套代码在 **Windows**（现在暂时用来代替树莓派）、**树莓派 OS 64 位**和 macOS 上都能运行。
 
 ## 安装
 
-### Windows
+默认的云端模式只需要 OpenCV 和 numpy，**不需要装 MediaPipe**。
 
-需要 64 位的 Python 3.10–3.12。
+### Windows
 
 ```bat
 py -m venv venv
@@ -24,8 +32,6 @@ python pi_uploader.py
 ```
 
 ### 树莓派
-
-必须是 **64 位**的 Raspberry Pi OS（Bookworm），因为 MediaPipe 只有 aarch64 的安装包。
 
 ```bash
 python3 -m venv --system-site-packages venv    # 带上系统包，这样 Pi 摄像头模块要用的 picamera2 也能用
@@ -37,26 +43,26 @@ python pi_uploader.py --no-preview             # 没接显示器时用这个，�
 - USB 摄像头直接用。
 - Pi 摄像头模块（排线接口）加 `--picamera`。如果缺 picamera2，先装：`sudo apt install python3-picamera2`。
 
-第一次运行时会自动下载 MediaPipe 模型到 `models/`，约 14 MB。
+想在本机提取关键点（`--extract local`）的话，要再装 MediaPipe：`pip install mediapipe`，而且系统必须是 64 位。第一次运行会下载模型到 `models/`，约 14 MB。
 
 ## 使用
 
 ```bash
-python pi_uploader.py                                  # 默认摄像头 0，默认服务器
+python pi_uploader.py                                  # 默认摄像头 0，默认服务器，云端提取
 python pi_uploader.py --server http://<VM IP>:5000     # 指定服务器
 python pi_uploader.py --video clip.mp4                 # 用视频文件代替摄像头（按原速播放）
-python pi_uploader.py --save run.npz                   # 同时把关键点存到本地
+python pi_uploader.py --extract local                  # 在本机跑 MediaPipe，只上传关键点
 ```
 
 **服务器地址**默认是 `http://104.196.110.57:5000`，也就是现在 `lab6-server` 的地址。虚拟机重启后 IP 可能会变，到时候用 `--server` 指定新地址，或者设环境变量 `ASL_SERVER`。
 
 预览窗口里：
-- 左上角是帧率和服务器状态（绿色表示连上了，后面是往返延迟）；
-- 下面一行显示有没有检测到手；
+- 左上角是实际上传的帧率、每帧大小、服务器往返延迟，以及服务器每帧提取用了多少毫秒；
+- 下面一行显示服务器有没有检测到手；
 - 左下角大字：正在比划时显示灰色的临时猜测，手放下后显示最终结果；
 - 按 `q` 或 `Esc` 退出，按 `m` 切换镜像。
 
-退出时会把识别出的整句打印出来。
+退出时会打印识别出的整句。云端模式下预览窗口不画骨骼，因为关键点在服务器上；想看骨骼就打开 Mac 监视界面（`../mac gui`）。
 
 **比划要求**（服务器靠这些切分手势）：
 - **两个手势之间把手放下**，放到腰部左右。
@@ -67,31 +73,30 @@ python pi_uploader.py --save run.npz                   # 同时把关键点存�
 |---|---|---|
 | `--server` | `$ASL_SERVER` 或上面的地址 | 服务器 |
 | `--device` | 本机主机名 | 设备名，Mac 监视器里会显示 |
+| `--extract` | `cloud` | `cloud`：上传 JPEG，服务器提取关键点；`local`：本机跑 MediaPipe，只上传关键点 |
 | `--camera N` / `--picamera` / `--video 文件` | 摄像头 0 | 输入来源（三选一） |
 | `--width --height --fps` | 640 480 30 | 向摄像头请求的分辨率和帧率 |
-| `--chunk` | 5 | 每次上传几帧 |
+| `--send-fps` | 15 | 云端模式：每秒上传几帧。15 和 30 准确率一样；服务器每帧约 55 ms，所以别超过 15 |
+| `--jpeg-width` | 640 | 云端模式：上传宽度。人在画面里小的时候，320 会明显掉准确率；人占满画面时 320–480 也够 |
+| `--jpeg-quality` | 70 | 云端模式：JPEG 质量 |
+| `--chunk` | 5 | 每次上传几帧（另外最多攒 0.2 秒就发） |
 | `--no-preview` | 关 | 不开窗口，适合没有显示器的树莓派 |
-| `--save x.npz` | — | 同时保存关键点和时间戳，可以用 `../gcp assets/client_example.py` 重发 |
+| `--save x.npz` | — | 仅本地模式：同时保存关键点和时间戳 |
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
-| `pi_uploader.py` | 主程序：读取摄像头或视频、提取关键点、显示预览、打印结果 |
-| `holistic.py` | MediaPipe Holistic（Tasks API）→ `(543, 3)`，和 Mac demo 的提取方式完全相同 |
-| `uploader.py` | 后台上传线程：攒够几帧就发一次。网络慢不会卡住摄像头；服务器断开时只保留最近 3 秒，恢复后从新的一段开始 |
-
-## 注意
-
-- **帧率**：模型是按 30 fps 训练的，低于 20 fps 时，快的手势会认得差。程序会显示实际帧率；`--no-preview` 模式下每 5 秒打印一次，低于 15 fps 时会给出警告。树莓派 4 只有 CPU，跑 Holistic 能到多少帧还没测过。
-- **不要自己镜像画面**：程序把原始画面送进 MediaPipe，只有预览窗口是镜像的。
-- 同一时间只有一台设备用同一个 `--device` 名字。默认用主机名，所以一般不会冲突。
+| `pi_uploader.py` | 主程序：读取摄像头或视频、压缩上传（或本机提取关键点）、显示预览、打印结果 |
+| `uploader.py` | 后台上传线程，能发 JPEG 或关键点。网络慢不会卡住摄像头；服务器断开时只保留最近 3 秒，恢复后从新的一段开始 |
+| `holistic.py` | 仅本地模式：MediaPipe Holistic → `(543, 3)`，和 Mac demo 的提取方式完全相同 |
 
 ## 已经测过 / 还没测过
 
-- **测过**（在 Mac 上，用本地服务器）：
-  - 用 `--video` 实时播放 `demo.MOV`（47 秒，2019 帧），全部上传成功，往返 3–28 ms。
-  - 服务器切出 16 个手势。词表内、且置信度高的 8 个（thank you、yes、no、he/she/it、we/us、who、where、why）全部认对，和 Mac demo 的结果一致。
-  - 服务器断开时，摄像头循环不会被卡住（每帧入队 < 0.2 ms）；服务器恢复后能自动接上。
-  - 预览画面能正常绘制。
+- **测过**：
+  - 云端模式，从 Mac 经公网连 `lab6-server`：用 `--video` 实时播放 `demo.MOV`（47 秒），客户端不装 MediaPipe。实际上传 15.0 fps，每帧约 17 KB，往返 100–185 ms，服务器每帧提取约 55 ms，没有积压。
+    - 服务器切出 16 个手势，词表内 9 个认对 7 个（thank you、yes、no、we/us、who、where、why）。
+    - 本地模式同一段视频认对 8 个。单次运行、每个词只有一个样本，差一个词在正常波动范围内。
+  - 本地模式：同一段视频全部上传成功，结果和 Mac demo 一致。
+  - 服务器断开时，摄像头循环不会被卡住；服务器恢复后能自动接上。
 - **还没测过**：真正的 Windows 电脑、树莓派、Pi 摄像头模块（`--picamera`）、实时摄像头输入。摄像头和视频文件走的是同一套处理流程，只是读帧的方式不同。

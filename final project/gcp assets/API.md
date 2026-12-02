@@ -1,6 +1,9 @@
 # 接口说明（给树莓派端）
 
-树莓派端负责：摄像头画面 → MediaPipe Holistic → 每帧 543 个关键点，然后把关键点发到服务器。服务器只收关键点，不收图像。
+两种分工都支持：
+
+- **云端提取（默认，`../Raspberry Pi/pi_uploader.py` 就是这样做的）**：树莓派只把摄像头画面压成小 JPEG 发上来（`POST /stream_frames`，见第 5 节），服务器跑 MediaPipe Holistic 再识别。树莓派 4 跑 Holistic 只有 3–4 fps，太慢，所以推荐这种方式。
+- **本地提取**：树莓派自己跑 MediaPipe Holistic，每帧得到 543 个关键点，只上传关键点（第 1–4 节）。适合性能够的设备（PC、树莓派 5）。
 
 ## 1. 关键点格式
 
@@ -141,3 +144,28 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 | `GET /vocab` | 250 个词 |
 | `GET /monitor/frames?after=N` | 序号 N 之后收到的所有帧（`.npz`），给 Mac 监视器 GUI 用 |
 | `GET /monitor/results?after=N` | 序号 N 之后的所有识别结果，以及正在进行的临时猜测 |
+
+## 5. 上传摄像头画面（云端提取）：`POST /stream_frames`
+
+`../Raspberry Pi/uploader.py` 里的 `StreamUploader(kind="jpeg")` 已经实现了这个接口，可以直接用。
+
+请求体是一个 `.npz`（`Content-Type: application/octet-stream`），包含：
+
+| 字段 | 形状 | 说明 |
+|---|---|---|
+| `jpeg` | `(N,)` uint8 | N 张 JPEG 首尾拼接在一起 |
+| `sizes` | `(N,)` int64 | 每张 JPEG 的字节数 |
+| `timestamps` | `(N,)` float64 | 每帧的拍摄时间（秒，只要递增就行，比如 `time.monotonic()`） |
+
+参数和 `/stream` 一样，放在 query string 里：`device`、`reset`、`k`。
+
+- **画面不要镜像**。
+- 宽度用 **640 px** 左右。打手语的人在画面里比较小时，320 px 会明显降低准确率（实测平均置信度 72%，640 px 是 83%）；如果人占满画面，320–480 px 也够用。
+- 帧率 **15 fps** 就够了。实测 15 fps 和 30 fps 准确率一样，降到 6 fps 也基本不掉；但服务器每帧要算约 55 ms，30 fps 会超过它一个流的处理能力。
+- 每次上传几帧即可（客户端默认攒 0.2 秒发一次）；一次最多 120 帧。
+
+服务器收到后**立即返回**：帧先放进这个设备的队列，由后台线程逐帧提取关键点，再交给和 `/stream` 相同的切分和识别流程。所以：
+- 返回里的 `results` 是**从上次上传到现在**完成的手势；最后一个手势在 `POST /stream/end` 的返回里。
+- 其他返回字段：`partial`、`active`（同 `/stream`），`queued`（还在排队的帧数，持续变大说明服务器跟不上，应该降低帧率），`dropped`（排队超过 60 帧时丢掉的最老帧数），`extract_ms`（服务器每帧提取耗时），`hands`（最近一帧是否检测到左手、右手），`face`。
+- JPEG 头不对返回 400；服务器没装 mediapipe 时返回 503（`GET /health` 里 `frame_upload` 为 false）。
+- 提取出的关键点同样会进监视接口，Mac 监视界面照常显示骨骼。

@@ -3,14 +3,16 @@
 整体分工：
 
 ```
-树莓派：摄像头 → MediaPipe Holistic → 关键点 (T, 543, 3) ──HTTP──┐
-                                                               ▼
-GCP 虚拟机：本目录的 Flask 服务 → 切分手势 → 单词模型（TFLite，250 词）→ 结果
-                                                               │
-Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示收到的骨骼和识别结果
+树莓派：摄像头 → 640 px JPEG，15 fps ──HTTP /stream_frames──┐     （默认：云端提取）
+   或：摄像头 → MediaPipe Holistic → 关键点 ──HTTP /stream──┤     （本地提取）
+                                                           ▼
+GCP 虚拟机：[MediaPipe Holistic] → 切分手势 → 单词模型（TFLite，250 词）→ 结果
+                                                           │
+Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示骨骼和识别结果
 ```
 
-- **给树莓派端的接口说明在 [API.md](API.md)**：关键点格式、三种发送方式和示例代码。
+- **为什么默认在云端提取关键点**：树莓派 4 跑 Holistic 只有 3–4 fps，而实测低于约 6 fps 准确率会明显下降（60 段 WLASL：5.8 fps 时首选 83%，3.6 fps 时 65%）。虚拟机上每帧约 55 ms，15 fps 一个流用不满一个 CPU 核。
+- **给树莓派端的接口说明在 [API.md](API.md)**：关键点格式、各种发送方式和示例代码；上传画面的格式在第 5 节。
 - 模型是 Kaggle ISLR 比赛第一名的单词模型（[sign/kaggle-asl-signs-1st-place](https://huggingface.co/sign/kaggle-asl-signs-1st-place)，MIT 许可）。
   - 输入就是原始关键点，预处理已经内置在模型里。
   - 只依赖 numpy、ai-edge-litert 和 Flask，**Linux 上可以直接跑**，不需要 GPU。
@@ -21,12 +23,13 @@ Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示收到的�
 
 | 文件 | 作用 |
 |---|---|
-| `app.py` | Flask 服务：`/predict`、`/segment`、`/stream`、`/monitor/*` |
+| `app.py` | Flask 服务：`/predict`、`/segment`、`/stream`、`/stream_frames`、`/monitor/*` |
+| `extractor.py` | 云端提取：解码上传的 JPEG，用 MediaPipe Holistic 得到关键点（每个设备一个实例） |
 | `word_model.py` | 单词模型推理（TFLite） |
 | `segmentation.py` | 按"手放下"自动切分手势，并重采样到 30 fps |
 | `landmarks.py` | 关键点布局，检查输入格式 |
 | `monitor.py` | 在内存里记录收到的帧和结果，给 Mac 监视器读取 |
-| `download_model.py` | 下载模型到 `models/`（约 11 MB） |
+| `download_model.py` | 下载模型到 `models/`：单词模型约 11 MB，Holistic 约 14 MB |
 | `setup_vm.sh` | 在虚拟机上一键安装、自检，可选安装成系统服务 |
 | `test_server.py` | 自检，不需要联网 |
 | `client_example.py` | 客户端示例，只依赖 numpy。树莓派端可以直接 import |
@@ -144,4 +147,6 @@ PORT=5050 python app.py
   - 自检在干净的 Python 3.10 venv 里全部通过，覆盖 `/predict`、`/segment`、`/stream`、监视接口和错误输入；
   - gunicorn 加 HTTP 客户端在本机跑通；
   - Mac 监视器能实时显示 `simulate_pi.py` 发来的流和单次上传。
-  - **还没有在真正的 GCP 虚拟机上跑过。**
+  - 已部署在 `lab6-server` 上，自检全部通过。从 Mac 经公网按 15 fps、640 px 上传 `demo.MOV`：每帧约 17 KB，往返 100–185 ms，服务器每帧提取约 55 ms；切出 16 个手势，词表内 9 个认对 7 个。
+- 云端提取需要额外的系统库：`libgl1 libglib2.0-0 libegl1 libgles2 libportaudio2`（`setup_vm.sh` 会装）。缺 `libEGL` 时 MediaPipe 加载失败，`/health` 的 `frame_upload` 会是 false。
+- 云端提取会把摄像头画面传到服务器（服务器只在内存里处理，不保存）。只想上传坐标的话，在设备上用 `--extract local`。

@@ -1,8 +1,11 @@
-"""Background uploader: keypoint frames -> POST /stream on the cloud server.
+"""Background uploader to the cloud server, in one of two forms:
+
+- kind="keypoints": (543, 3) MediaPipe keypoints extracted on this device -> POST /stream
+- kind="jpeg":      JPEG camera frames; the server runs MediaPipe     -> POST /stream_frames
 
 The capture loop calls put() for every frame and never waits for the network. A
 separate thread sends whatever has accumulated (at least `chunk` frames, or after
-`max_wait` seconds) as one .npz (float16 keypoints + timestamps). If the network is
+`max_wait` seconds) as one .npz (keypoints or JPEGs, plus timestamps). If the network is
 slower than the camera, uploads simply get bigger; if the server is unreachable, only
 the newest `max_backlog` frames are kept and the next successful upload starts a new
 stream on the server.
@@ -24,10 +27,14 @@ import numpy as np
 
 
 class StreamUploader(threading.Thread):
-    def __init__(self, server: str, device: str, chunk: int = 5, max_wait: float = 0.2,
-                 max_backlog: int = 90, timeout: float = 5.0,
+    def __init__(self, server: str, device: str, kind: str = "keypoints", chunk: int = 5,
+                 max_wait: float = 0.2, max_backlog: int = 90, timeout: float = 5.0,
                  on_result: Callable[[dict], None] | None = None):
         super().__init__(daemon=True)
+        if kind not in ("keypoints", "jpeg"):
+            raise ValueError(f"unknown kind {kind!r}")
+        self.kind = kind
+        self.endpoint = "/stream" if kind == "keypoints" else "/stream_frames"
         self.base = server.rstrip("/")
         self.device = device
         self.chunk, self.max_wait, self.timeout = chunk, max_wait, timeout
@@ -45,13 +52,17 @@ class StreamUploader(threading.Thread):
         self.sent = 0
         self.dropped = 0
         self.results: list[dict] = []
+        self.last_response: dict = {}       # e.g. server-side extract_ms / hands for kind="jpeg"
 
     # --- called from the capture loop --------------------------------------------------
-    def put(self, points: np.ndarray, t: float):
+    def put(self, item, t: float):
+        """item: (543, 3) keypoints for kind="keypoints", JPEG bytes for kind="jpeg"."""
+        if self.kind == "keypoints":
+            item = np.asarray(item).astype(np.float16)
         with self._cv:
             if len(self._buf) == self._buf.maxlen:
                 self.dropped += 1
-            self._buf.append((points.astype(np.float16), float(t)))
+            self._buf.append((item, float(t)))
             if len(self._buf) >= self.chunk:
                 self._cv.notify()
 
@@ -91,14 +102,18 @@ class StreamUploader(threading.Thread):
 
     def _send(self, batch):
         buf = io.BytesIO()
-        np.savez(buf, landmarks=np.stack([p for p, _ in batch]),
-                 timestamps=np.array([t for _, t in batch], dtype=np.float64))
+        ts = np.array([t for _, t in batch], dtype=np.float64)
+        if self.kind == "keypoints":
+            np.savez(buf, landmarks=np.stack([p for p, _ in batch]), timestamps=ts)
+        else:
+            np.savez(buf, jpeg=np.frombuffer(b"".join(j for j, _ in batch), np.uint8),
+                     sizes=np.array([len(j) for j, _ in batch], dtype=np.int64), timestamps=ts)
         query = {"device": self.device}
         if self._reset:
             query["reset"] = 1
         t0 = time.monotonic()
         try:
-            res = self._post("/stream?" + urllib.parse.urlencode(query), buf.getvalue())
+            res = self._post(self.endpoint + "?" + urllib.parse.urlencode(query), buf.getvalue())
         except (urllib.error.URLError, OSError, ValueError) as e:
             self.connected, self.error = False, f"{getattr(e, 'reason', e)}"
             self.dropped += len(batch)
@@ -110,6 +125,7 @@ class StreamUploader(threading.Thread):
             self.connected, self.error = True, res["error"]
             return
         self.connected, self.error, self._reset = True, "", False
+        self.last_response = res
         self.sent += len(batch)
         self.partial, self.active = res.get("partial"), bool(res.get("active"))
         self._handle(res.get("results", []))

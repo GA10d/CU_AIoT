@@ -1,9 +1,17 @@
-"""Camera -> MediaPipe Holistic keypoints -> live upload to the ASL cloud server (/stream).
+"""Camera -> live upload to the ASL cloud server, which splits the stream into signs
+(lower your hands between signs) and sends back one word per sign.
 
-Runs on Windows, macOS and Raspberry Pi OS 64-bit. The server splits the stream into
-signs (lower your hands between signs) and sends back one word per sign.
+Two ways to split the work (--extract):
+  cloud (default)  upload small JPEG frames; the server runs MediaPipe Holistic. The device
+                   only needs OpenCV -- use this on a Raspberry Pi 4 (Holistic manages only
+                   ~3-4 fps there, too slow for the model).
+  local            run MediaPipe Holistic here and upload only the keypoints (needs
+                   `pip install mediapipe`; a fast PC, or a Pi 5).
+
+Runs on Windows, macOS and Raspberry Pi OS 64-bit.
 
     python pi_uploader.py                              # webcam 0, server from ASL_SERVER or default
+    python pi_uploader.py --extract local              # keypoints extracted on this device
     python pi_uploader.py --server http://<VM IP>:5000
     python pi_uploader.py --no-preview                 # headless Raspberry Pi (results printed)
     python pi_uploader.py --picamera                   # Raspberry Pi Camera Module (picamera2)
@@ -24,7 +32,6 @@ import time
 import cv2
 import numpy as np
 
-from holistic import Holistic
 from uploader import StreamUploader
 
 DEFAULT_SERVER = os.environ.get("ASL_SERVER", "http://104.196.110.57:5000")
@@ -111,8 +118,10 @@ class VideoSource:
 # Preview
 # --------------------------------------------------------------------------------------
 
-def draw(bgr: np.ndarray, pts: np.ndarray, mirror: bool) -> np.ndarray:
+def draw(bgr: np.ndarray, pts: np.ndarray | None, mirror: bool) -> np.ndarray:
     img = bgr.copy()
+    if pts is None:
+        return cv2.flip(img, 1) if mirror else img
     h, w = img.shape[:2]
 
     def xy(p):
@@ -139,10 +148,23 @@ def put_text(img, text, org, scale=0.6, color=(255, 255, 255), thick=1):
 
 # --------------------------------------------------------------------------------------
 
+def encode_jpeg(bgr: np.ndarray, width: int, quality: int) -> bytes:
+    h, w = bgr.shape[:2]
+    if w > width:
+        bgr = cv2.resize(bgr, (width, round(h * width / w)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise RuntimeError("JPEG encoding failed")
+    return buf.tobytes()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--server", default=DEFAULT_SERVER, help=f"default: {DEFAULT_SERVER}")
     ap.add_argument("--device", default=socket.gethostname(), help="name shown on the server/monitor")
+    ap.add_argument("--extract", choices=("cloud", "local"), default="cloud",
+                    help="where MediaPipe runs: cloud = upload JPEG frames (default), "
+                         "local = run it here and upload keypoints")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--camera", type=int, default=0, help="OpenCV camera index")
     src.add_argument("--picamera", action="store_true", help="Raspberry Pi Camera Module (picamera2)")
@@ -150,10 +172,18 @@ def main():
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--fps", type=int, default=30, help="requested camera frame rate")
+    ap.add_argument("--send-fps", type=float, default=15.0,
+                    help="cloud mode: frames uploaded per second (accuracy holds down to ~6)")
+    ap.add_argument("--jpeg-width", type=int, default=640,
+                    help="cloud mode: upload width in px (320-480 is enough if the signer fills the frame)")
+    ap.add_argument("--jpeg-quality", type=int, default=70, help="cloud mode: JPEG quality 1-100")
     ap.add_argument("--chunk", type=int, default=5, help="frames per upload")
     ap.add_argument("--no-preview", action="store_true", help="no window (headless Pi)")
-    ap.add_argument("--save", help="also save all keypoints + timestamps to this .npz")
+    ap.add_argument("--save", help="local mode: also save all keypoints + timestamps to this .npz")
     args = ap.parse_args()
+    cloud = args.extract == "cloud"
+    if cloud and args.save:
+        ap.error("--save only works with --extract local")
 
     if args.video:
         source = VideoSource(args.video)
@@ -167,15 +197,20 @@ def main():
         print(f"[{r.get('start_s', 0):6.1f}-{r.get('end_s', 0):6.1f}s] "
               f"{r.get('label') or r.get('error')}  {r.get('prob', 0):.0%}{flag}", flush=True)
 
-    print(f"server {args.server}  device {args.device!r}")
-    holistic = Holistic()
-    up = StreamUploader(args.server, args.device, chunk=args.chunk, on_result=on_result)
+    print(f"server {args.server}  device {args.device!r}  extract={args.extract}")
+    holistic = None
+    if not cloud:
+        from holistic import Holistic   # needs mediapipe
+        holistic = Holistic()
+    up = StreamUploader(args.server, args.device, kind="jpeg" if cloud else "keypoints",
+                        chunk=args.chunk, on_result=on_result)
     up.start()
 
     mirror = True
     saved_pts, saved_ts = [], []
-    fps, last_t, last_report = 0.0, None, time.monotonic()
+    fps, last_t, last_report, last_sent = 0.0, None, time.monotonic(), -1e9
     last_word, last_word_t = "", 0.0
+    kb_sum, n_sent = 0.0, 0
     try:
         while True:
             ok, bgr, t = source.read()
@@ -184,33 +219,58 @@ def main():
                     break
                 time.sleep(0.01)
                 continue
-            pts = holistic.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), int(t * 1000))
-            up.put(pts, t)
-            if args.save:
-                saved_pts.append(pts)
-                saved_ts.append(t)
+            pts = None
+            if cloud:
+                if t - last_sent < 1.0 / args.send_fps - 0.005:   # rate limit the upload
+                    sent_now = False
+                else:
+                    jpeg = encode_jpeg(bgr, args.jpeg_width, args.jpeg_quality)
+                    up.put(jpeg, t)
+                    last_sent, sent_now = t, True
+                    kb_sum, n_sent = kb_sum + len(jpeg) / 1024, n_sent + 1
+            else:
+                pts = holistic.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), int(t * 1000))
+                up.put(pts, t)
+                sent_now = True
+                if args.save:
+                    saved_pts.append(pts)
+                    saved_ts.append(t)
 
             now = time.monotonic()
-            if last_t is not None:
-                fps = 0.9 * fps + 0.1 / max(now - last_t, 1e-3) if fps else 1 / max(now - last_t, 1e-3)
-            last_t = now
+            if sent_now:   # fps = frames actually processed / uploaded
+                if last_t is not None:
+                    inst = 1 / max(now - last_t, 1e-3)
+                    fps = 0.9 * fps + 0.1 * inst if fps else inst
+                last_t = now
             if up.results and up.results[-1].get("label") and up.results[-1] is not last_word:
                 last_word, last_word_t = up.results[-1], now
 
-            status = (f"{fps:4.1f} fps | " + (f"server ok {up.rtt_ms:.0f} ms" if up.connected
-                      else f"server: {up.error or 'connecting...'}"))
+            server = (f"server ok {up.rtt_ms:.0f} ms" if up.connected
+                      else f"server: {up.error or 'connecting...'}")
+            if cloud:
+                lr = up.last_response
+                status = f"{fps:4.1f} fps sent ({kb_sum / max(n_sent, 1):.0f} KB) | {server}"
+                if lr.get("extract_ms"):
+                    status += f" | cloud {lr['extract_ms']:.0f} ms/frame"
+                if lr.get("queued", 0) > 5:
+                    status += f" | {lr['queued']} queued"
+                hands = lr.get("hands", {})
+                hands = any(hands.values()) if hands else None
+            else:
+                status = f"{fps:4.1f} fps | {server}"
+                hands = bool(np.isfinite(pts[468:489, 0]).any() or np.isfinite(pts[522:543, 0]).any())
+
             if args.no_preview:
                 if now - last_report > 5:
                     print(status + (f" | dropped {up.dropped}" if up.dropped else ""), flush=True)
-                    if fps < 15:
-                        print("  warning: below 15 fps; the model expects ~30 fps", flush=True)
+                    if fps < 6:
+                        print("  warning: below 6 fps; recognition gets noticeably worse", flush=True)
                     last_report = now
                 continue
 
             img = draw(bgr, pts, mirror)
-            put_text(img, status, (10, 25), color=(120, 255, 120) if up.connected else (80, 80, 255))
-            hands = np.isfinite(pts[468:489, 0]).any() or np.isfinite(pts[522:543, 0]).any()
-            put_text(img, "hands: yes" if hands else "hands: none", (10, 50))
+            put_text(img, status, (10, 25), 0.5, color=(120, 255, 120) if up.connected else (80, 80, 255))
+            put_text(img, {True: "hands: yes", False: "hands: none", None: "hands: ?"}[hands], (10, 50))
             if up.active and up.partial:
                 put_text(img, f"{up.partial['label']}?", (10, img.shape[0] - 60), 1.2, (180, 180, 180), 2)
             if last_word and now - last_word_t < 4:
@@ -229,7 +289,8 @@ def main():
         source.release()
         cv2.destroyAllWindows()
         up.close()
-        holistic.close()
+        if holistic is not None:
+            holistic.close()
         if args.save and saved_pts:
             np.savez_compressed(args.save, landmarks=np.stack(saved_pts).astype(np.float16),
                                 timestamps=np.array(saved_ts))

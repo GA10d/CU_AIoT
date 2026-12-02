@@ -104,6 +104,31 @@ res = client.get("/monitor/results", query_string={"after": 0}).json["results"]
 check("/monitor/results", [x["word"] for x in res if x["device"] == "test"] == words,
       f"{len(res)} results total")
 
+# frame upload (/stream_frames): server-side MediaPipe on JPEG frames. No person in these
+# synthetic frames, so only the plumbing is checked; real video: see Raspberry Pi/README.md
+import extractor  # noqa: E402
+if extractor.available():
+    import cv2  # noqa: E402
+    jpgs = [cv2.imencode(".jpg", np.full((240, 320, 3), 40 * i % 255, np.uint8))[1].tobytes()
+            for i in range(6)]
+    buf = io.BytesIO()
+    np.savez(buf, jpeg=np.frombuffer(b"".join(jpgs), np.uint8),
+             sizes=np.array([len(j) for j in jpgs]), timestamps=np.arange(6) / 15 + 500.0)
+    r = client.post("/stream_frames", query_string={"device": "jpeg-test", "reset": 1, "wait": 1},
+                    data=buf.getvalue(), content_type="application/octet-stream")
+    j = r.json
+    check("/stream_frames (6 blank JPEGs)", r.status_code == 200 and j["frames_in"] == 6
+          and j["queued"] == 0 and j["extract_ms"] > 0
+          and j["hands"] == {"left": False, "right": False},
+          f"{j.get('extract_ms')} ms/frame" if r.status_code == 200 else str(j))
+    client.post("/stream/end", query_string={"device": "jpeg-test"})
+    bad = io.BytesIO()
+    np.savez(bad, jpeg=np.zeros(10, np.uint8), sizes=np.array([5, 5]), timestamps=np.array([0.0, 0.1]))
+    r = client.post("/stream_frames", data=bad.getvalue(), content_type="application/octet-stream")
+    check("/stream_frames broken JPEG -> 400", r.status_code == 400, r.json.get("error"))
+else:
+    print("SKIP  /stream_frames (mediapipe or models/holistic_landmarker.task missing)")
+
 # errors
 r = post_npy("/predict", np.zeros((10, 100, 3), np.float32))
 check("wrong shape -> 400", r.status_code == 400, r.json["error"])

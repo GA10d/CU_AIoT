@@ -8,8 +8,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PORT="${PORT:-5000}"
 
-sudo apt-get update -qq
-sudo apt-get install -y python3-venv >/dev/null
+APT="sudo apt-get -o DPkg::Lock::Timeout=600"   # wait if unattended-upgrades holds the lock
+$APT update -qq
+# For mediapipe (server-side keypoints, /stream_frames): libgl1 + libglib2.0-0 for OpenCV,
+# libegl1 + libgles2 for MediaPipe's native library, libportaudio2 for its sounddevice import
+$APT install -y python3-venv libgl1 libglib2.0-0 libegl1 libgles2 libportaudio2 >/dev/null
 
 if [ ! -d venv ]; then
     python3 -m venv venv

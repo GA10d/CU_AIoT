@@ -1,4 +1,5 @@
-"""ASL word recognition HTTP server (Flask). Input: MediaPipe Holistic keypoints, not video.
+"""ASL word recognition HTTP server (Flask). Input: MediaPipe Holistic keypoints, or camera
+frames (JPEG) that the server turns into keypoints itself.
 
 Endpoints (full spec in API.md):
     GET  /health                 -> {"status": "ok", ...}
@@ -8,6 +9,8 @@ Endpoints (full spec in API.md):
                                  lowered                            -> one word per sign
     POST /stream?device=pi1      live: small chunks of frames as they are captured; the
                                  server splits and recognises on the fly
+    POST /stream_frames?device=pi1  same as /stream, but the client sends small JPEG camera
+                                 frames and the server runs MediaPipe Holistic (extractor.py)
     POST /stream/end?device=pi1  end of a live stream (recognise the sign in progress)
     GET  /monitor/frames?after=N every frame received since N (.npz)  } used by the Mac
     GET  /monitor/results?after=N every result since N (JSON)         } monitor GUI
@@ -24,11 +27,13 @@ import io
 import os
 import threading
 import time
+from collections import deque
 
 import numpy as np
 from flask import Flask, Response, jsonify, request
 
-from landmarks import as_landmarks, trim_to_hands
+import extractor
+from landmarks import LEFT_HAND, RIGHT_HAND, as_landmarks, trim_to_hands
 from monitor import Monitor
 from segmentation import TARGET_FPS, OnlineSegmenter, resample, segment_signs
 from word_model import SignWordModel, WordResult, pretty
@@ -37,6 +42,9 @@ LOW_CONF = 0.5          # below this the sign is probably not in the vocabulary
 LOW_FPS_WARNING = 20.0  # the model was trained on ~30 fps video
 MAX_TOP_K = 20
 STREAM_IDLE_RESET = 5.0  # s without data from a device -> its next chunk starts a new stream
+STREAM_FORGET = 60.0     # s without data -> drop the stream (frees its MediaPipe instance)
+MAX_QUEUED_FRAMES = 60   # /stream_frames: frames waiting for MediaPipe (~4 s at 15 fps)
+WORKER_IDLE_EXIT = 10.0  # s; an idle frame worker thread exits
 PARTIAL_EVERY = 0.3      # s between live "sign in progress" guesses on /stream
 PARTIAL_MIN_FRAMES = 8
 
@@ -201,7 +209,7 @@ def _with_warnings(out: dict, ts: np.ndarray) -> dict:
 @app.get("/health")
 def health():
     return jsonify(status="ok", model="kaggle-asl-signs-1st-place", vocab_size=len(model.words),
-                   streams=len(streams))
+                   streams=len(streams), frame_upload=extractor.available())
 
 
 @app.get("/vocab")
@@ -260,18 +268,113 @@ def segment():
 # --------------------------------------------------------------------------------------
 
 class StreamState:
-    """One live stream per device: an online segmenter fed chunk by chunk."""
+    """One live stream per device: an online segmenter fed chunk by chunk.
+
+    /stream_frames streams also get a frame queue and a background worker thread that runs
+    MediaPipe on the queued JPEGs, so an upload returns at once instead of waiting for its
+    frames to be processed (otherwise frames pile up on the device and latency snowballs).
+    """
 
     def __init__(self):
         self.seg = OnlineSegmenter()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()       # segmenter / extractor state
         self.clip = monitor.new_clip()
         self.t0: float | None = None       # first timestamp (results are reported from 0)
-        self.last_ts = -np.inf
+        self.last_ts = -np.inf             # last frame fed to the segmenter
+        self.last_in = -np.inf             # last frame received (may still be queued)
         self.next_t = 0.0                  # clock for chunks sent without timestamps
         self.last_seen = time.time()
         self.last_partial = -np.inf
         self.partial: dict | None = None
+        # /stream_frames only
+        self.extractor: extractor.FrameExtractor | None = None
+        self.qcv = threading.Condition()   # guards everything below
+        self.frame_q: deque = deque()
+        self.pending: list[dict] = []      # finished signs not yet returned to the client
+        self.worker: threading.Thread | None = None
+        self.busy = False
+        self.closed = False
+        self.k = 5
+        self.extract_ms = 0.0
+        self.hands = {"left": False, "right": False}
+        self.face = False
+        self.dropped = 0
+
+    def enqueue(self, device: str, jpegs: list[bytes], ts: np.ndarray, k: int):
+        with self.qcv:
+            self.k = k
+            for item in zip(jpegs, ts):
+                self.frame_q.append(item)
+            while len(self.frame_q) > MAX_QUEUED_FRAMES:   # server overloaded: drop oldest
+                self.frame_q.popleft()
+                self.dropped += 1
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._work, args=(device,), daemon=True)
+                self.worker.start()
+            self.qcv.notify_all()
+
+    def take_pending(self) -> list[dict]:
+        with self.qcv:
+            out, self.pending = self.pending, []
+            return out
+
+    def drain(self, timeout: float = 10.0):
+        """Wait until every queued frame has been processed."""
+        deadline = time.time() + timeout
+        with self.qcv:
+            while (self.frame_q or self.busy) and time.time() < deadline:
+                self.qcv.wait(timeout=0.1)
+
+    def _work(self, device: str):
+        while True:
+            with self.qcv:
+                while not self.frame_q and not self.closed:
+                    if not self.qcv.wait(timeout=WORKER_IDLE_EXIT) and not self.frame_q:
+                        self.worker = None          # idle: exit; enqueue() starts a new one
+                        return
+                if self.closed:
+                    self.worker = None
+                    return
+                batch = list(self.frame_q)
+                self.frame_q.clear()
+                self.busy = True
+            try:
+                with self.lock:
+                    if self.extractor is None:
+                        self.extractor = extractor.FrameExtractor()
+                    for jpeg, t in batch:
+                        t0 = time.perf_counter()
+                        try:
+                            pts = self.extractor.process(jpeg, float(t))
+                        except ValueError:
+                            continue                # undecodable frame: skip it
+                        ms = (time.perf_counter() - t0) * 1000
+                        self.extract_ms = ms if not self.extract_ms else 0.9 * self.extract_ms + 0.1 * ms
+                        self.hands = {"left": bool(np.isfinite(pts[LEFT_HAND, 0]).any()),
+                                      "right": bool(np.isfinite(pts[RIGHT_HAND, 0]).any())}
+                        self.face = bool(np.isfinite(pts[0, 0]))
+                        finished, _ = _push(self, device, pts[None], np.array([float(t)]), self.k)
+                        if finished:
+                            with self.qcv:
+                                self.pending += finished
+            except Exception:  # noqa: BLE001 - keep the stream alive, log the cause
+                app.logger.exception("frame worker for %s failed", device)
+            finally:
+                with self.qcv:
+                    self.busy = False
+                    self.qcv.notify_all()
+
+    def close(self):
+        with self.qcv:
+            self.closed = True
+            self.qcv.notify_all()
+            worker = self.worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=10)
+        with self.lock:
+            if self.extractor is not None:
+                self.extractor.close()
+                self.extractor = None
 
 
 streams: dict[str, StreamState] = {}
@@ -279,12 +382,20 @@ streams_lock = threading.Lock()
 
 
 def _stream_state(device: str, fresh: bool = False) -> StreamState:
+    stale = []
     with streams_lock:
+        now = time.time()
         st = streams.get(device)
-        if fresh or st is None or time.time() - st.last_seen > STREAM_IDLE_RESET:
+        if fresh or st is None or now - st.last_seen > STREAM_IDLE_RESET:
+            if st is not None:
+                stale.append(st)
             st = streams[device] = StreamState()
-        st.last_seen = time.time()
-        return st
+        st.last_seen = now
+        for d in [d for d, s in streams.items() if now - s.last_seen > STREAM_FORGET]:
+            stale.append(streams.pop(d))
+    for old in stale:
+        threading.Thread(target=old.close, daemon=True).start()   # don't block this request
+    return st
 
 
 def _finish(st: StreamState, device: str, done, k: int) -> dict:
@@ -298,39 +409,80 @@ def _finish(st: StreamState, device: str, done, k: int) -> dict:
     return {"id": item["id"], **span, **res}
 
 
+def _push(st: StreamState, device: str, lm: np.ndarray, ts: np.ndarray, k: int) -> tuple[list, dict | None]:
+    """Feed frames into a stream's online segmenter (caller holds st.lock).
+    Returns (signs that just finished, current partial guess)."""
+    finished = []
+    if st.t0 is None and len(ts):
+        st.t0 = float(ts[0])
+    monitor.add_frames(st.clip, lm, ts)
+    for i in range(len(lm)):
+        done = st.seg.push(lm[i], float(ts[i]))
+        if done is not None:
+            finished.append(_finish(st, device, done, k))
+    if len(ts):
+        st.last_ts = float(ts[-1])
+
+    cur = st.seg.current()
+    if cur is None:
+        st.partial = None
+    elif len(cur[0]) >= PARTIAL_MIN_FRAMES and st.last_ts - st.last_partial >= PARTIAL_EVERY:
+        st.last_partial = st.last_ts
+        r = recognize(cur[0], cur[1], 3)
+        st.partial = {**result_json(r), "start_s": round(float(cur[1][0] - st.t0), 3),
+                      "time": time.time()} if r.top else None
+    return finished, st.partial
+
+
+def _open_stream(device: str, body: dict, first_ts: float | None) -> StreamState:
+    st = _stream_state(device, fresh=str(_param("reset", body) or "0").lower() in ("1", "true"))
+    if first_ts is not None and first_ts <= st.last_in:   # device clock went back -> new stream
+        st = _stream_state(device, fresh=True)
+    return st
+
+
 @app.post("/stream")
 def stream():
     lm, ts, fps, body = read_request()
     k, device = _top_k(body), _device(body)
-    st = _stream_state(device, fresh=str(_param("reset", body) or "0").lower() in ("1", "true"))
-    if ts is not None and len(ts) and ts[0] <= st.last_ts:  # device clock went back -> new stream
-        st = _stream_state(device, fresh=True)
-    finished = []
+    st = _open_stream(device, body, float(ts[0]) if ts is not None and len(ts) else None)
     with st.lock:
         if ts is None:
             ts = st.next_t + np.arange(len(lm), dtype=np.float64) / fps
-        if st.t0 is None and len(ts):
-            st.t0 = float(ts[0])
-        monitor.add_frames(st.clip, lm, ts)
-        for i in range(len(lm)):
-            done = st.seg.push(lm[i], float(ts[i]))
-            if done is not None:
-                finished.append(_finish(st, device, done, k))
+        finished, partial = _push(st, device, lm, ts, k)
         if len(ts):
-            st.last_ts = float(ts[-1])
             st.next_t = st.last_ts + 1.0 / fps
-
-        cur = st.seg.current()
-        if cur is None:
-            st.partial = None
-        elif len(cur[0]) >= PARTIAL_MIN_FRAMES and st.last_ts - st.last_partial >= PARTIAL_EVERY:
-            st.last_partial = st.last_ts
-            r = recognize(cur[0], cur[1], 3)
-            st.partial = {**result_json(r), "start_s": round(float(cur[1][0] - st.t0), 3),
-                          "time": time.time()} if r.top else None
-        partial = st.partial
+            st.last_in = st.last_ts
     return jsonify(results=finished, active=st.seg.active, partial=partial,
                    frames_in=len(lm), stream_time=round(st.last_ts - (st.t0 or 0), 3))
+
+
+@app.post("/stream_frames")
+def stream_frames():
+    """Live stream of JPEG camera frames; keypoints are extracted here (see extractor.py).
+    Returns at once; signs finished since the previous upload come back in `results`."""
+    if not extractor.available():
+        return jsonify(error="frame upload is not set up on this server "
+                             "(needs mediapipe and models/holistic_landmarker.task)"), 503
+    try:
+        jpegs, ts = extractor.decode_upload(request.get_data())
+    except ValueError as e:
+        raise BadRequest(str(e)) from None
+    keep = ts > np.maximum.accumulate(np.r_[-np.inf, ts[:-1]])     # drop non-advancing frames
+    jpegs, ts = [j for j, ok in zip(jpegs, keep) if ok], ts[keep]
+    body: dict = {}
+    k, device = _top_k(body), _device(body)
+    st = _open_stream(device, body, float(ts[0]))
+    st.last_in = float(ts[-1])
+    st.enqueue(device, jpegs, ts, k)
+    if str(_param("wait", body) or "0") in ("1", "true"):   # tests: process before replying
+        st.drain()
+    with st.qcv:
+        queued, dropped = len(st.frame_q), st.dropped
+    return jsonify(results=st.take_pending(), active=st.seg.active, partial=st.partial,
+                   frames_in=len(jpegs), queued=queued, dropped=dropped,
+                   stream_time=round(max(st.last_ts - (st.t0 or st.last_ts), 0.0), 3),
+                   extract_ms=round(st.extract_ms, 1), hands=st.hands, face=st.face)
 
 
 @app.post("/stream/end")
@@ -341,9 +493,12 @@ def stream_end():
         st = streams.pop(device, None)
     if st is None:
         return jsonify(results=[])
+    st.drain()
     with st.lock:
         done = st.seg.flush()
         finished = [_finish(st, device, done, _top_k(body))] if done is not None else []
+    finished = st.take_pending() + finished
+    st.close()
     return jsonify(results=finished)
 
 
