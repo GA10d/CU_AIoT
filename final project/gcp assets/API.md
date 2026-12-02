@@ -1,0 +1,143 @@
+# 接口说明（给树莓派端）
+
+树莓派端负责：摄像头画面 → MediaPipe Holistic → 每帧 543 个关键点，然后把关键点发到服务器。服务器只收关键点，不收图像。
+
+## 1. 关键点格式
+
+每帧是一个 `(543, 3)` 的 float 数组，一段就是 `(T, 543, 3)`：
+
+| 下标 | 部位 | 点数 |
+|---|---|---|
+| 0–467 | 脸（face mesh） | 468 |
+| 468–488 | 左手（打手语者自己的左手，按 MediaPipe 的标注） | 21 |
+| 489–521 | 身体（pose） | 33 |
+| 522–542 | 右手 | 21 |
+
+- 每个点是 `(x, y, z)`，直接用 MediaPipe 给的值：x、y 是相对于图像宽、高归一化的 0–1 坐标，z 不用做处理。
+- **某个部位这一帧没检测到，就把那一整段填成 NaN**（JSON 里用 `null`）。不要填 0。
+- **人脸只取前 468 个点**。新版 MediaPipe Tasks 的人脸会带 10 个虹膜点，一共 478 个，多出来的丢掉。
+- **用摄像头的原始画面做提取，不要镜像**。预览时想镜像，只翻转显示用的那一份。
+- 帧率尽量接近 **30 fps**，因为模型是用 30 fps 的手机视频训练的。服务器会把更高的帧率降到 30 fps，但低于 20 fps 时它会在返回里给出 `warning`，快的手势会认得比较差。
+- 尽量每帧都带上**时间戳**（秒，比如 `time.time()`，或者摄像头的时间戳）。服务器用时间戳重采样、切分手势。不带时间戳时，服务器就按 `fps` 参数（默认 30）推算时间。
+
+### 从 MediaPipe 结果组装一帧
+
+```python
+import numpy as np
+
+def to_frame(result) -> np.ndarray:
+    """MediaPipe Holistic 结果 -> (543, 3)，没检测到的部位是 NaN。"""
+    frame = np.full((543, 3), np.nan, dtype=np.float32)
+    parts = (
+        (result.face_landmarks, 0, 468),
+        (result.left_hand_landmarks, 468, 21),
+        (result.pose_landmarks, 489, 33),
+        (result.right_hand_landmarks, 522, 21),
+    )
+    for lms, start, n in parts:
+        if lms:
+            lms = getattr(lms, "landmark", lms)  # 旧版 mp.solutions.holistic 多包了一层 .landmark
+            frame[start:start + n] = [[p.x, p.y, p.z] for p in list(lms)[:n]]
+    return frame
+```
+
+新版 Tasks API（`HolisticLandmarker`）和旧版 `mp.solutions.holistic` 都能用这个函数。我们在 Mac 上测试用的是 Tasks API 的 VIDEO 模式。
+
+## 2. 三种发送方式
+
+最省事的是直接 `from client_example import predict, StreamClient`。这个文件只依赖 numpy。
+
+| 方式 | 适合 | 谁来切分手势 |
+|---|---|---|
+| `POST /stream` | **实时**：边拍边发，每 5 帧左右发一次 | 服务器（手放下就算一个手势结束） |
+| `POST /predict` | 树莓派自己判断出一个手势的起止，然后整段发上来 | 树莓派 |
+| `POST /segment` | 录好一整段（多个手势）一次性上传 | 服务器 |
+
+### 实时（推荐）
+
+```python
+from client_example import StreamClient
+
+sc = StreamClient("http://<VM IP>:8000", device="pi1", chunk=5)
+while True:
+    frame = to_frame(result)          # (543, 3)
+    for r in sc.add(frame, time.time()):
+        print(r["label"], r["prob"])  # 手势结束、手放下约 0.25 秒后返回
+sc.close()                            # 结束时调用，把正在比的那个手势也识别掉
+```
+
+- 两个手势之间**要把手放下**（大约到腰部）。服务器靠手腕相对肩膀、臀部的高度判断手势的开始和结束，所以画面里最好能拍到上半身到腰。
+- 每次上传的返回里还有：
+  - `partial`：正在比的手势的临时猜测；
+  - `active`：当前是否正在比划。
+- `StreamClient` 的上传在调用者的线程里进行。如果网络慢、拖慢了摄像头循环，就把 `add()` 放到单独的线程里。
+- 一个 `device` 超过 5 秒没有发数据，下次上传就会当成新的一段流。
+
+### 一次一个手势
+
+```python
+from client_example import predict
+r = predict(landmarks, timestamps=ts, server="http://<VM IP>:8000", device="pi1")
+# r["word"], r["label"], r["prob"], r["top"], r["low_confidence"]
+```
+
+## 3. HTTP 细节（不用 client_example.py 时参考）
+
+请求体可以是下面三种之一：
+- `Content-Type: application/octet-stream`：
+  - `.npy`，形状 `(T, 543, 3)`，float32 或 float16 都可以，float16 能省一半流量；
+  - 或者 `.npz`，包含 `landmarks`，可选 `timestamps`（秒，形状 `(T,)`）。
+- `multipart/form-data`：文件字段名是 `file`，内容同上。
+- JSON：`{"landmarks": [[[x, y, z], ...543 个], ...], "timestamps": [...], "fps": 30}`，缺失的点写 `null`。JSON 比二进制大很多倍。
+
+参数可以放在 query string、表单或 JSON 里：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `fps` | 30 | 没有时间戳时，用它推算时间 |
+| `k` | 5 | 返回前几个候选，上限 20 |
+| `device` | 客户端 IP | 设备名。在 `/stream` 里区分不同的流，监视器里也会显示 |
+| `reset` | 0 | 仅 `/stream`：设为 1 表示开始一段新的流 |
+
+### 返回
+
+`/predict` 返回 200（检测不到手时返回 422）：
+
+```json
+{
+  "word": "thankyou", "label": "thank you", "prob": 0.86, "low_confidence": false,
+  "top": [{"word": "thankyou", "label": "thank you", "prob": 0.86}, "..."],
+  "frames_used": 44, "infer_ms": 9.4, "frames_in": 75, "input_fps": 30.0, "total_ms": 12.3
+}
+```
+
+- `word` 是词表里的原始写法（`thankyou`），`label` 是给人看的写法（`thank you`）。
+- `low_confidence` 在 `prob < 0.5` 时为 true，这时多半是词表外的手势。模型只认识 250 个词，词表外的手势也会被硬猜成其中一个，可以用 `GET /vocab` 查看词表。
+
+`/segment` 返回每个手势一项，外加由高置信度词拼成的 `text`：
+
+```json
+{"text": "thank you yes no",
+ "segments": [{"start_s": 1.13, "end_s": 2.42, "word": "thankyou", "prob": 0.93, "...": "..."}],
+ "frames_in": 417, "input_fps": 30.0, "total_ms": 52.5}
+```
+
+`/stream` 返回：
+
+```json
+{"results": [{"start_s": 6.38, "end_s": 8.32, "word": "yes", "prob": 0.73, "...": "..."}],
+ "active": false, "partial": null, "frames_in": 5, "stream_time": 8.6}
+```
+
+`results` 在大多数请求里是空的，只有某个手势刚结束时才有内容。
+
+出错时返回 400，内容是 `{"error": "..."}`。常见原因：形状不对、文件无法解析、时间戳数量和帧数不一致。
+
+## 4. 其他接口
+
+| 接口 | 作用 |
+|---|---|
+| `GET /health` | 服务器是否正常 |
+| `GET /vocab` | 250 个词 |
+| `GET /monitor/frames?after=N` | 序号 N 之后收到的所有帧（`.npz`），给 Mac 监视器 GUI 用 |
+| `GET /monitor/results?after=N` | 序号 N 之后的所有识别结果，以及正在进行的临时猜测 |
