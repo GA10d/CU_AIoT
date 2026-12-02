@@ -1,0 +1,134 @@
+"""Background uploader: keypoint frames -> POST /stream on the cloud server.
+
+The capture loop calls put() for every frame and never waits for the network. A
+separate thread sends whatever has accumulated (at least `chunk` frames, or after
+`max_wait` seconds) as one .npz (float16 keypoints + timestamps). If the network is
+slower than the camera, uploads simply get bigger; if the server is unreachable, only
+the newest `max_backlog` frames are kept and the next successful upload starts a new
+stream on the server.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from typing import Callable
+
+import numpy as np
+
+
+class StreamUploader(threading.Thread):
+    def __init__(self, server: str, device: str, chunk: int = 5, max_wait: float = 0.2,
+                 max_backlog: int = 90, timeout: float = 5.0,
+                 on_result: Callable[[dict], None] | None = None):
+        super().__init__(daemon=True)
+        self.base = server.rstrip("/")
+        self.device = device
+        self.chunk, self.max_wait, self.timeout = chunk, max_wait, timeout
+        self.on_result = on_result
+        self._buf: deque = deque(maxlen=max_backlog)
+        self._cv = threading.Condition()
+        self._stopping = False
+        self._reset = True          # first upload (and the one after an outage) starts a new stream
+        # status for the UI (read-only from other threads)
+        self.connected = False
+        self.error = ""
+        self.rtt_ms = 0.0
+        self.partial: dict | None = None
+        self.active = False
+        self.sent = 0
+        self.dropped = 0
+        self.results: list[dict] = []
+
+    # --- called from the capture loop --------------------------------------------------
+    def put(self, points: np.ndarray, t: float):
+        with self._cv:
+            if len(self._buf) == self._buf.maxlen:
+                self.dropped += 1
+            self._buf.append((points.astype(np.float16), float(t)))
+            if len(self._buf) >= self.chunk:
+                self._cv.notify()
+
+    def close(self, timeout: float = 10.0) -> list[dict]:
+        """Send what is left, tell the server the stream ended, return its last results."""
+        with self._cv:
+            self._stopping = True
+            self._cv.notify()
+        self.join(timeout)
+        try:
+            res = self._post(f"/stream/end?device={urllib.parse.quote(self.device)}", b"")
+            self._handle(res.get("results", []))
+            return res.get("results", [])
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.error = str(e)
+            return []
+
+    # --- upload thread -----------------------------------------------------------------
+    def run(self):
+        while True:
+            with self._cv:
+                deadline = time.monotonic() + self.max_wait
+                while not self._stopping and len(self._buf) < self.chunk:
+                    left = deadline - time.monotonic()
+                    if left <= 0 and self._buf:
+                        break
+                    self._cv.wait(timeout=max(left, 0.05))
+                batch = list(self._buf)
+                self._buf.clear()
+                stopping = self._stopping
+            if batch:
+                self._send(batch)
+            if stopping:
+                with self._cv:
+                    if not self._buf:
+                        return
+
+    def _send(self, batch):
+        buf = io.BytesIO()
+        np.savez(buf, landmarks=np.stack([p for p, _ in batch]),
+                 timestamps=np.array([t for _, t in batch], dtype=np.float64))
+        query = {"device": self.device}
+        if self._reset:
+            query["reset"] = 1
+        t0 = time.monotonic()
+        try:
+            res = self._post("/stream?" + urllib.parse.urlencode(query), buf.getvalue())
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            self.connected, self.error = False, f"{getattr(e, 'reason', e)}"
+            self.dropped += len(batch)
+            self._reset = True      # frames were lost: don't glue the next ones onto this sign
+            time.sleep(0.5)
+            return
+        self.rtt_ms = (time.monotonic() - t0) * 1000
+        if "error" in res and "results" not in res:
+            self.connected, self.error = True, res["error"]
+            return
+        self.connected, self.error, self._reset = True, "", False
+        self.sent += len(batch)
+        self.partial, self.active = res.get("partial"), bool(res.get("active"))
+        self._handle(res.get("results", []))
+
+    def _handle(self, results: list[dict]):
+        for r in results:
+            self.results.append(r)
+            if self.on_result:
+                self.on_result(r)
+
+    def _post(self, path: str, data: bytes) -> dict:
+        req = urllib.request.Request(self.base + path, data=data, method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:   # 4xx/5xx with a JSON body
+            body = e.read()
+            try:
+                return json.loads(body)
+            except ValueError:
+                raise urllib.error.URLError(f"HTTP {e.code}") from None
