@@ -17,7 +17,11 @@ Runs on Windows, macOS and Raspberry Pi OS 64-bit.
     python pi_uploader.py --picamera                   # Raspberry Pi Camera Module (picamera2)
     python pi_uploader.py --video clip.mp4             # replay a video file instead of a camera
 
-Preview window keys: q / Esc = quit, m = toggle mirror.
+The preview shows how the server splits the signs: a green start line and an orange
+put-down line (the wrist must rise above the first to start a sign and drop below the
+second to end it; both move up by themselves if the hands rest high, e.g. on a desk),
+the state (hands down / signing / hands lowered), and when a new stream starts or a
+movement is ignored. Preview window keys: q / Esc = quit, m = toggle mirror.
 """
 
 from __future__ import annotations
@@ -141,6 +145,35 @@ def draw(bgr: np.ndarray, pts: np.ndarray | None, mirror: bool) -> np.ndarray:
     return cv2.flip(img, 1) if mirror else img
 
 
+SEG_LABELS = {"rest": ("HANDS DOWN - ready for the next sign", (230, 170, 110)),
+              "signing": ("SIGNING", (110, 215, 100)),
+              "ending": ("HANDS LOWERED - confirming...", (60, 185, 245))}
+END_TEXT = {"sign": "hands down -> recognising", "too_short": "ignored: too short",
+            "moved_to_rest": "ignored: hands only moved to their rest position"}
+NEW_STREAM_TEXT = {"reset": "new stream (started / reconnected)", "idle": "new stream (no data for 5 s)",
+                   "clock": "new stream (device clock went back)", "first": "new stream"}
+
+
+def draw_segmenter(img: np.ndarray, seg: dict):
+    """Server's view of the signing: start / put-down lines and the current state."""
+    h, w = img.shape[:2]
+    for key, color, label in (("enter_y", (110, 215, 100), "start line: wrist above = signing"),
+                              ("exit_y", (60, 185, 245), "put-down line: wrist below = hands down")):
+        y = seg.get(key)
+        if y is None or not 0 <= y <= 1:
+            continue
+        y = int(y * h)
+        for x in range(0, w, 16):                       # dashed
+            cv2.line(img, (x, y), (min(x + 9, w), y), color, 2, cv2.LINE_AA)
+        put_text(img, label, (10, y - 6), 0.45, color)
+    text, color = SEG_LABELS.get(seg.get("state"), ("", (200, 200, 200)))
+    if text:
+        put_text(img, text, (10, 78), 0.7, color, 2)
+    if seg.get("enter", 0.35) > 0.35 + 1e-3:
+        put_text(img, "(hands rest high, e.g. seated at a desk: lines raised)", (10, 100), 0.45,
+                 (200, 200, 200))
+
+
 def put_text(img, text, org, scale=0.6, color=(255, 255, 255), thick=1):
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
     cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
@@ -210,6 +243,7 @@ def main():
     saved_pts, saved_ts = [], []
     fps, last_t, last_report, last_sent = 0.0, None, time.monotonic(), -1e9
     last_word, last_word_t = "", 0.0
+    note, note_t = "", 0.0           # short message: new stream / sign ended / ignored
     kb_sum, n_sent = 0.0, 0
     try:
         while True:
@@ -244,6 +278,15 @@ def main():
                 last_t = now
             if up.results and up.results[-1].get("label") and up.results[-1] is not last_word:
                 last_word, last_word_t = up.results[-1], now
+            while up.events:
+                kind, info = up.events.popleft()
+                if kind == "new_stream":
+                    note = NEW_STREAM_TEXT.get(info, f"new stream ({info})")
+                else:
+                    note = END_TEXT.get(info.get("why"), "hands down")
+                note_t = now
+                if args.no_preview and (kind == "new_stream" or info.get("why") != "sign"):
+                    print(f"[segmenter] {note}", flush=True)
 
             server = (f"server ok {up.rtt_ms:.0f} ms" if up.connected
                       else f"server: {up.error or 'connecting...'}")
@@ -271,6 +314,10 @@ def main():
             img = draw(bgr, pts, mirror)
             put_text(img, status, (10, 25), 0.5, color=(120, 255, 120) if up.connected else (80, 80, 255))
             put_text(img, {True: "hands: yes", False: "hands: none", None: "hands: ?"}[hands], (10, 50))
+            if up.seg:
+                draw_segmenter(img, up.seg)   # lines are horizontal: same after mirroring
+            if note and now - note_t < 2.5:
+                put_text(img, note, (10, 125), 0.6, (255, 255, 255), 2)
             if up.active and up.partial:
                 put_text(img, f"{up.partial['label']}?", (10, img.shape[0] - 60), 1.2, (180, 180, 180), 2)
             if last_word and now - last_word_t < 4:

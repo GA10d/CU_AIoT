@@ -81,7 +81,7 @@ print("      " + "\n      ".join(
 d = np.load(SAMPLES / "demo_sentence.npz")
 lm, ts = d["landmarks"], d["timestamps"] + 1000.0   # device clock need not start at 0
 seq0 = client.get("/monitor/results").json["last_seq"]
-live, partials = [], 0
+live, partials, states, first = [], 0, set(), None
 for i in range(0, len(lm), 5):
     buf = io.BytesIO()
     np.savez(buf, landmarks=lm[i:i + 5], timestamps=ts[i:i + 5])
@@ -89,19 +89,29 @@ for i in range(0, len(lm), 5):
                     data=buf.getvalue(), content_type="application/octet-stream").json
     live += j["results"]
     partials += j["partial"] is not None
+    states.add(j["seg"]["state"])
+    first = first or j
 live += client.post("/stream/end", query_string={"device": "test"}).json["results"]
 words = [s["word"] for s in live]
 check("/stream demo_sentence in 5-frame chunks", len(words) == 5
       and [words[i] for i in (0, 2, 3)] == ["thankyou", "yes", "no"]
       and live[0]["start_s"] < 2.0, f"{words}, {partials} partial guesses")
+seg = first["seg"]
+check("  segmenter state in replies", first["new_stream"] == "reset" and states == {"rest", "signing", "ending"}
+      and 0 < seg["enter_y"] < 1 and seg["enter_y"] < seg["exit_y"] and seg["enter"] > seg["exit"],
+      f"new_stream={first['new_stream']}, states={sorted(states)}, enter {seg['enter']} at y={seg['enter_y']}")
 
 # monitor feed sees every streamed frame and result
 r = client.get("/monitor/frames", query_string={"after": seq0})
 f = np.load(io.BytesIO(r.data))
 check("/monitor/frames", len(f["seq"]) == len(lm) and f["landmarks"].shape == (len(lm), 543, 3)
       and np.allclose(f["ts"], ts), f"{len(f['seq'])} frames")
+check("  per-frame segmenter state", set(np.unique(f["seg_state"]).tolist()) == {0, 1, 2}
+      and np.isfinite(f["seg_enter"]).all(), f"{(f['seg_state'] == 1).sum()} frames signing")
 res = client.get("/monitor/results", query_string={"after": 0}).json["results"]
-check("/monitor/results", [x["word"] for x in res if x["device"] == "test"] == words,
+mine = [x for x in res if x["device"] == "test"]
+check("/monitor/results", [x["word"] for x in mine if x["kind"] != "event"] == words
+      and [x["reason"] for x in mine if x.get("event") == "stream_start"][-1:] == ["reset"],
       f"{len(res)} results total")
 
 # frame upload (/stream_frames): server-side MediaPipe on JPEG frames. No person in these

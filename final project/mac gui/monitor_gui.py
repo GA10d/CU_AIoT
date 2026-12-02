@@ -7,6 +7,11 @@ the recognition results.
 
 Data comes from the server's monitor feed (GET /monitor/frames and /monitor/results),
 so it shows whatever any client (the Raspberry Pi, simulate_pi.py, ...) sends.
+
+For live streams it also shows how the server cuts signs: the start line and the
+put-down line (from the wrist height thresholds, which adapt to where the hands rest),
+whether the server thinks the hands are down, signing, or just lowered, and when a new
+stream starts or a movement is ignored.
 """
 
 from __future__ import annotations
@@ -48,6 +53,16 @@ C_LEFT = QColor(255, 150, 60)     # signer's left hand
 C_RIGHT = QColor(70, 190, 255)    # signer's right hand
 C_TEXT = QColor(235, 235, 240)
 C_DIM = QColor(140, 140, 150)
+C_REST = QColor(120, 150, 210)    # segmenter: hands down
+C_SIGN = QColor(90, 205, 120)     # signing
+C_END = QColor(240, 180, 60)      # hands just lowered, about to end the sign
+SEG_STYLE = {0: ("手已放下 · 等待下一个手势", C_REST), 1: ("比划中", C_SIGN),
+             2: ("手放下了 · 确认中…", C_END)}
+DEFAULT_ENTER = 0.35              # server defaults; higher means it learned a raised rest
+STREAM_REASONS = {"reset": "设备开始或重连", "idle": "超过 5 秒没收到数据", "clock": "设备时间倒退",
+                  "first": "第一次收到这台设备"}
+DROP_REASONS = {"too_short": "动作太短，忽略", "moved_to_rest": "只是把手放到休息位置，忽略"}
+NO_SEG = (-1, float("nan"), float("nan"), float("nan"))
 
 
 # --------------------------------------------------------------------------------------
@@ -55,7 +70,7 @@ C_DIM = QColor(140, 140, 150)
 # --------------------------------------------------------------------------------------
 
 class FeedWorker(QThread):
-    frames = Signal(object, object, object)      # clip (N,), ts (N,), landmarks (N, 543, 3)
+    frames = Signal(object, object, object, object)   # clip, ts, landmarks (N, 543, 3), seg (N, 4)
     results = Signal(list, bool)                 # results, is_initial_history
     partial = Signal(dict)                       # device -> partial guess
     status = Signal(bool, str)                   # connected, message
@@ -91,7 +106,12 @@ class FeedWorker(QThread):
                 d = np.load(io.BytesIO(self._get(f"/monitor/frames?after={seq}")))
                 if len(d["seq"]):
                     seq = int(d["seq"][-1])
-                    self.frames.emit(d["clip"], d["ts"], d["landmarks"].astype(np.float32))
+                    if "seg_state" in d.files:       # (state, height, enter, exit) per frame
+                        seg = np.stack([d["seg_state"].astype(np.float32), d["seg_height"],
+                                        d["seg_enter"], d["seg_exit"]], axis=1)
+                    else:                            # older server
+                        seg = np.tile(np.array(NO_SEG, np.float32), (len(d["seq"]), 1))
+                    self.frames.emit(d["clip"], d["ts"], d["landmarks"].astype(np.float32), seg)
                     n_frames += len(d["seq"])
                 else:
                     seq = max(seq, int(d["last_seq"]))
@@ -161,12 +181,22 @@ class SkeletonView(QWidget):
         self.show_face = True
         self.caption = ""            # big text at the bottom (current word)
         self.caption_dim = False
+        self.seg = NO_SEG            # (state, height, enter, exit) of the shown frame
+        self.show_seg = True
+        self.flash_text, self.flash_color, self.flash_until = "", C_TEXT, 0.0
         self.setMinimumSize(480, 360)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def set_frame(self, lm: np.ndarray):
-        self.frame = lm
+    def set_frame(self, lm: np.ndarray, seg=NO_SEG):
+        state, prev = int(seg[0]), int(self.seg[0])
+        if prev in (1, 2) and state == 0:
+            self.flash("手已放下 → 识别这个手势", C_REST, 1.2)
+        self.frame, self.seg = lm, tuple(float(v) for v in seg)
         self.last_update = time.time()
+        self.update()
+
+    def flash(self, text: str, color: QColor, seconds: float = 2.0):
+        self.flash_text, self.flash_color, self.flash_until = text, color, time.time() + seconds
         self.update()
 
     def _rect(self) -> QRectF:
@@ -206,6 +236,18 @@ class SkeletonView(QWidget):
                     draw_lines(qp, hand, S.HAND, to_xy, round_pen(color, 2.5))
                     draw_dots(qp, hand, to_xy, color.lighter(130), 3.0)
             qp.setOpacity(1.0)
+            if self.show_seg and not idle:
+                self._draw_segmenter(qp, r, lm, to_xy)
+
+        if self.flash_text and time.time() < self.flash_until:
+            qp.setFont(font(18, bold=True))
+            band = QRectF(r.left(), r.top() + 56, r.width(), 34)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(0, 0, 0, 150))
+            w = qp.fontMetrics().horizontalAdvance(self.flash_text) + 30
+            qp.drawRoundedRect(QRectF(band.center().x() - w / 2, band.top(), w, band.height()), 8, 8)
+            qp.setPen(self.flash_color)
+            qp.drawText(band, Qt.AlignCenter, self.flash_text)
 
         if idle:
             qp.setPen(C_DIM)
@@ -218,6 +260,74 @@ class SkeletonView(QWidget):
             qp.setPen(C_DIM if self.caption_dim else C_TEXT)
             qp.drawText(band, Qt.AlignCenter, self.caption)
         qp.end()
+
+
+    def _draw_segmenter(self, qp: QPainter, r: QRectF, lm: np.ndarray, to_xy):
+        """Start / put-down lines at the server's wrist-height thresholds, the higher wrist,
+        a height meter and the segmenter state."""
+        state, height, enter, exit_ = self.seg
+        if state < 0:
+            return
+        pose = lm[S.POSE]
+        with np.errstate(invalid="ignore"):
+            sh = float(np.nanmean(pose[[11, 12], 1])) if np.isfinite(pose[[11, 12], 1]).any() else float("nan")
+            hip = float(np.nanmean(pose[[23, 24], 1])) if np.isfinite(pose[[23, 24], 1]).any() else float("nan")
+        text, color = SEG_STYLE.get(int(state), ("", C_DIM))
+
+        if np.isfinite(sh) and np.isfinite(hip):
+            for thr, label, c in ((enter, "开始线：手腕高过它 = 开始比划", C_SIGN),
+                                  (exit_, "放下线：手腕低于它 = 手放下", C_END)):
+                y = r.top() + (hip - thr * (hip - sh)) * r.height()
+                if not r.top() <= y <= r.bottom():
+                    continue
+                pen = QPen(c, 1.5, Qt.DashLine)
+                qp.setPen(pen)
+                qp.drawLine(QPointF(r.left(), y), QPointF(r.right() - 40, y))
+                qp.setFont(font(10))
+                qp.drawText(QRectF(r.left() + 6, y - 16, r.width() - 50, 14), Qt.AlignLeft, label)
+            wrists = pose[[15, 16]]
+            if np.isfinite(wrists[:, 1]).any():
+                w = wrists[int(np.nanargmin(wrists[:, 1]))]
+                if _finite(w[:2]):
+                    qp.setPen(QPen(color, 3))
+                    qp.setBrush(Qt.NoBrush)
+                    qp.drawEllipse(to_xy(w), 11, 11)
+
+        # height meter on the right: -0.2 (below the hips) .. 1.4 (above the shoulders)
+        lo, hi = -0.2, 1.4
+        bar = QRectF(r.right() - 30, r.top() + 50, 14, r.height() - 140)
+        def at(v):
+            return bar.bottom() - (min(max(v, lo), hi) - lo) / (hi - lo) * bar.height()
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(QColor(50, 54, 62))
+        qp.drawRoundedRect(bar, 5, 5)
+        if np.isfinite(height):
+            qp.setBrush(color)
+            qp.drawRoundedRect(QRectF(bar.left(), at(height), bar.width(), bar.bottom() - at(height)), 5, 5)
+        for thr, c in ((enter, C_SIGN), (exit_, C_END)):
+            qp.setPen(QPen(c, 2))
+            qp.drawLine(QPointF(bar.left() - 5, at(thr)), QPointF(bar.right() + 5, at(thr)))
+        qp.setPen(C_DIM)
+        qp.setFont(font(9))
+        for v, name in ((1.0, "肩"), (0.0, "臀")):
+            qp.drawText(QPointF(bar.left() - 16, at(v) + 4), name)
+
+        # state label, top left
+        qp.setFont(font(15, bold=True))
+        tw = qp.fontMetrics().horizontalAdvance(text) + 34
+        pill = QRectF(r.left() + 10, r.top() + 10, tw, 30)
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(QColor(0, 0, 0, 150))
+        qp.drawRoundedRect(pill, 15, 15)
+        qp.setBrush(color)
+        qp.drawEllipse(QPointF(pill.left() + 15, pill.center().y()), 6, 6)
+        qp.setPen(color)
+        qp.drawText(pill.adjusted(26, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+        if enter > DEFAULT_ENTER + 1e-3:
+            qp.setFont(font(10))
+            qp.setPen(C_DIM)
+            qp.drawText(QPointF(pill.right() + 10, pill.center().y() + 4),
+                        "手放得比较高（坐着/桌面），切分线已自动调高")
 
 
 class HandView(QWidget):
@@ -372,6 +482,9 @@ class MainWindow(QMainWindow):
         self.face = QCheckBox("显示脸部")
         self.face.setChecked(True)
         self.face.toggled.connect(lambda v: setattr(self.view, "show_face", v))
+        self.segcheck = QCheckBox("显示切分线")
+        self.segcheck.setChecked(True)
+        self.segcheck.toggled.connect(self._set_show_seg)
         top = QHBoxLayout()
         top.addWidget(QLabel("服务器"))
         top.addWidget(self.url, 1)
@@ -381,6 +494,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.aspect)
         top.addWidget(self.mirror)
         top.addWidget(self.face)
+        top.addWidget(self.segcheck)
 
         # left: body view + caption strip
         self.view = SkeletonView()
@@ -432,7 +546,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         # playback state
-        self.queue: deque = deque()          # (clip, ts, landmarks, arrival wall time)
+        self.queue: deque = deque()          # (clip, ts, landmarks, seg, arrival wall time)
         self.cur_clip, self.cur_ts, self.due = -1, 0.0, 0.0
         self.clip_t0: dict[int, float] = {}  # first timestamp seen per clip
         self.clip_wall: dict[int, float] = {}  # wall time that first frame arrived
@@ -472,12 +586,12 @@ class MainWindow(QMainWindow):
         self.conn_label.setStyleSheet(f"color: {'#5c5' if ok else '#e66'};")
 
     # --- data in ------------------------------------------------------------------------
-    def _on_frames(self, clip, ts, lm):
+    def _on_frames(self, clip, ts, lm, seg):
         now = time.time()
-        for c, t, f in zip(clip.tolist(), ts.tolist(), lm):
+        for c, t, f, sg in zip(clip.tolist(), ts.tolist(), lm, seg):
             self.clip_t0.setdefault(c, t)
             self.clip_wall.setdefault(c, now)
-            self.queue.append((c, t, f, now))
+            self.queue.append((c, t, f, sg, now))
         while len(self.queue) > MAX_QUEUE:
             self.queue.popleft()
 
@@ -505,7 +619,7 @@ class MainWindow(QMainWindow):
         now = time.time()
         shown = None
         while self.queue:
-            clip, t, f, arrived = self.queue[0]
+            clip, t, f, sg, arrived = self.queue[0]
             lag = self._lag(clip, t, arrived, now)
             if lag > SKIP_LAG and len(self.queue) > 1:    # far behind (network stall): skip
                 self.queue.popleft()
@@ -522,11 +636,12 @@ class MainWindow(QMainWindow):
             if now - due > 0.25:                            # fell behind: resync clock
                 due = now
             self.cur_clip, self.cur_ts, self.due = clip, t, due
-            shown = f
+            shown = (f, sg)
         if shown is not None:
-            self.view.set_frame(shown)
-            self.left_hand.set_points(shown[S.LEFT_HAND])
-            self.right_hand.set_points(shown[S.RIGHT_HAND])
+            f, sg = shown
+            self.view.set_frame(f, sg)
+            self.left_hand.set_points(f[S.LEFT_HAND])
+            self.right_hand.set_points(f[S.RIGHT_HAND])
         else:
             self.left_hand.update()
             self.right_hand.update()
@@ -551,6 +666,11 @@ class MainWindow(QMainWindow):
             self.view.caption, self.view.caption_dim = f"{p['label']}?", True
 
     def _show_result(self, r: dict):
+        if r.get("kind") == "event":
+            text, color = self._event_text(r)
+            self.view.flash(text, color, 2.5)
+            self._add_history(r)
+            return
         label = r.get("label") or "（没有检测到手）"
         low = bool(r.get("low_confidence", True))
         self.word.setText(label + ("?" if low and r.get("word") else ""))
@@ -567,10 +687,22 @@ class MainWindow(QMainWindow):
                 f"<span style='color:#777'>{w}?</span>" if lo else w for w, lo in self.words))
         self._add_history(r)
 
+    @staticmethod
+    def _event_text(r: dict) -> tuple[str, QColor]:
+        if r.get("event") == "stream_start":
+            return f"新的一段：{STREAM_REASONS.get(r.get('reason'), r.get('reason', ''))}", C_REST
+        return DROP_REASONS.get(r.get("why"), "这一段不算手势，忽略"), C_DIM
+
     def _add_history(self, r: dict):
+        stamp = time.strftime("%H:%M:%S", time.localtime(r.get("server_time", time.time())))
+        if r.get("kind") == "event":
+            text, color = self._event_text(r)
+            item = QListWidgetItem(f"{stamp}  {r.get('device', '?'):<8} —— {text} ——")
+            item.setForeground(color if r.get("event") == "stream_start" else QColor(110, 110, 110))
+            self.history.insertItem(0, item)
+            return
         label = r.get("label") or "（没有检测到手）"
         low = bool(r.get("low_confidence", True))
-        stamp = time.strftime("%H:%M:%S", time.localtime(r.get("server_time", time.time())))
         item = QListWidgetItem(f"{stamp}  {r.get('device', '?'):<8} {label}  {r.get('prob', 0):.0%}")
         if low:
             item.setForeground(QColor(130, 130, 130))
@@ -584,6 +716,10 @@ class MainWindow(QMainWindow):
         for w in (self.view, self.left_hand, self.right_hand):
             w.aspect = a / b
             w.update()
+
+    def _set_show_seg(self, on: bool):
+        self.view.show_seg = on
+        self.view.update()
 
     def _set_mirror(self, on: bool):
         for w in (self.view, self.left_hand, self.right_hand):

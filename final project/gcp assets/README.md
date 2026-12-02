@@ -26,7 +26,7 @@ Mac：../mac gui/monitor_gui.py ◀── 监视接口：实时显示骨骼和�
 | `app.py` | Flask 服务：`/predict`、`/segment`、`/stream`、`/stream_frames`、`/monitor/*` |
 | `extractor.py` | 云端提取：解码上传的 JPEG，用 MediaPipe Holistic 得到关键点（每个设备一个实例） |
 | `word_model.py` | 单词模型推理（TFLite） |
-| `segmentation.py` | 按"手放下"自动切分手势，并重采样到 30 fps |
+| `segmentation.py` | 按"手放下"自动切分手势（会自己学习手放在哪：站着、坐着手放腿上、手放桌面上都能切），并重采样到 30 fps |
 | `landmarks.py` | 关键点布局，检查输入格式 |
 | `monitor.py` | 在内存里记录收到的帧和结果，给 Mac 监视器读取 |
 | `download_model.py` | 下载模型到 `models/`：单词模型约 11 MB，Holistic 约 14 MB |

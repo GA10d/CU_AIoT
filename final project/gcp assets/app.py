@@ -35,7 +35,8 @@ from flask import Flask, Response, jsonify, request
 import extractor
 from landmarks import LEFT_HAND, RIGHT_HAND, as_landmarks, trim_to_hands
 from monitor import Monitor
-from segmentation import TARGET_FPS, OnlineSegmenter, resample, segment_signs
+from monitor import SEG_STATES
+from segmentation import TARGET_FPS, OnlineSegmenter, height_to_y, resample, segment_signs
 from word_model import SignWordModel, WordResult, pretty
 
 LOW_CONF = 0.5          # below this the sign is probably not in the vocabulary
@@ -286,6 +287,8 @@ class StreamState:
         self.last_seen = time.time()
         self.last_partial = -np.inf
         self.partial: dict | None = None
+        self.last_pts: np.ndarray | None = None   # last frame fed to the segmenter
+        self.new_reason: str | None = None        # why this stream started, until reported
         # /stream_frames only
         self.extractor: extractor.FrameExtractor | None = None
         self.qcv = threading.Condition()   # guards everything below
@@ -381,15 +384,21 @@ streams: dict[str, StreamState] = {}
 streams_lock = threading.Lock()
 
 
-def _stream_state(device: str, fresh: bool = False) -> StreamState:
+def _stream_state(device: str, fresh: str | None = None) -> StreamState:
+    """The device's live stream; a new one if `fresh` (the reason) or the old one went idle."""
     stale = []
     with streams_lock:
         now = time.time()
         st = streams.get(device)
-        if fresh or st is None or now - st.last_seen > STREAM_IDLE_RESET:
+        reason = fresh or ("first" if st is None else
+                           "idle" if now - st.last_seen > STREAM_IDLE_RESET else None)
+        if reason:
             if st is not None:
                 stale.append(st)
             st = streams[device] = StreamState()
+            st.new_reason = reason
+            monitor.add_result(kind="event", event="stream_start", reason=reason,
+                               device=device, clip=st.clip)
         st.last_seen = now
         for d in [d for d, s in streams.items() if now - s.last_seen > STREAM_FORGET]:
             stale.append(streams.pop(d))
@@ -415,13 +424,21 @@ def _push(st: StreamState, device: str, lm: np.ndarray, ts: np.ndarray, k: int) 
     finished = []
     if st.t0 is None and len(ts):
         st.t0 = float(ts[0])
-    monitor.add_frames(st.clip, lm, ts)
+    seg_info = []
     for i in range(len(lm)):
+        ends = st.seg.ends
         done = st.seg.push(lm[i], float(ts[i]))
+        seg_info.append((SEG_STATES[st.seg.state], st.seg.height, st.seg.enter, st.seg.exit))
         if done is not None:
             finished.append(_finish(st, device, done, k))
+        elif st.seg.ends > ends:   # hands went down but it was not a sign: tell the monitor
+            monitor.add_result(kind="event", event="sign_dropped", why=st.seg.last_end["why"],
+                               device=device, clip=st.clip,
+                               end_s=round(st.seg.last_end["t"] - st.t0, 3))
+    monitor.add_frames(st.clip, lm, ts, seg_info)
     if len(ts):
         st.last_ts = float(ts[-1])
+        st.last_pts = lm[-1]
 
     cur = st.seg.current()
     if cur is None:
@@ -435,10 +452,31 @@ def _push(st: StreamState, device: str, lm: np.ndarray, ts: np.ndarray, k: int) 
 
 
 def _open_stream(device: str, body: dict, first_ts: float | None) -> StreamState:
-    st = _stream_state(device, fresh=str(_param("reset", body) or "0").lower() in ("1", "true"))
+    reset = str(_param("reset", body) or "0").lower() in ("1", "true")
+    st = _stream_state(device, fresh="reset" if reset else None)
     if first_ts is not None and first_ts <= st.last_in:   # device clock went back -> new stream
-        st = _stream_state(device, fresh=True)
+        st = _stream_state(device, fresh="clock")
     return st
+
+
+def _seg_json(st: StreamState) -> dict:
+    """Segmenter state for the device's display: state (rest / signing / ending), wrist
+    height and thresholds (0 = hips, 1 = shoulders), the image y (0-1, unmirrored) of the
+    start and put-down lines in the last processed frame, and why the last sign ended."""
+    info = st.seg.info()
+    if st.last_pts is not None:
+        for key in ("enter", "exit"):
+            y = height_to_y(st.last_pts, info[key])
+            info[key + "_y"] = None if y is None else round(y, 4)
+    if info["last_end"] and st.t0 is not None:
+        info["last_end"] = {**info["last_end"], "t": round(info["last_end"]["t"] - st.t0, 3)}
+    return info
+
+
+def _stream_reply(st: StreamState, **fields):
+    new, st.new_reason = st.new_reason, None
+    return jsonify(results=fields.pop("results"), active=st.seg.active, partial=st.partial,
+                   seg=_seg_json(st), new_stream=new, **fields)
 
 
 @app.post("/stream")
@@ -449,12 +487,12 @@ def stream():
     with st.lock:
         if ts is None:
             ts = st.next_t + np.arange(len(lm), dtype=np.float64) / fps
-        finished, partial = _push(st, device, lm, ts, k)
+        finished, _ = _push(st, device, lm, ts, k)
         if len(ts):
             st.next_t = st.last_ts + 1.0 / fps
             st.last_in = st.last_ts
-    return jsonify(results=finished, active=st.seg.active, partial=partial,
-                   frames_in=len(lm), stream_time=round(st.last_ts - (st.t0 or 0), 3))
+        return _stream_reply(st, results=finished, frames_in=len(lm),
+                             stream_time=round(st.last_ts - (st.t0 or 0), 3))
 
 
 @app.post("/stream_frames")
@@ -479,7 +517,7 @@ def stream_frames():
         st.drain()
     with st.qcv:
         queued, dropped = len(st.frame_q), st.dropped
-    return jsonify(results=st.take_pending(), active=st.seg.active, partial=st.partial,
+    return _stream_reply(st, results=st.take_pending(),
                    frames_in=len(jpegs), queued=queued, dropped=dropped,
                    stream_time=round(max(st.last_ts - (st.t0 or st.last_ts), 0.0), 3),
                    extract_ms=round(st.extract_ms, 1), hands=st.hands, face=st.face)

@@ -73,6 +73,7 @@ sc.close()                            # 结束时调用，把正在比的那个�
 - 每次上传的返回里还有：
   - `partial`：正在比的手势的临时猜测；
   - `active`：当前是否正在比划。
+- 每次上传的返回里还有 `seg`（服务器切分手势的状态，见下面）和 `new_stream`（这次上传是否开始了新的一段流，以及原因：`reset` / `idle` / `clock` / `first`，否则为 null）。
 - `StreamClient` 的上传在调用者的线程里进行。如果网络慢、拖慢了摄像头循环，就把 `add()` 放到单独的线程里。
 - 一个 `device` 超过 5 秒没有发数据，下次上传就会当成新的一段流。
 
@@ -134,6 +135,24 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 
 `results` 在大多数请求里是空的，只有某个手势刚结束时才有内容。
 
+`/stream` 和 `/stream_frames` 的返回里都有 `seg`，可以拿来在设备上显示服务器怎么切分：
+
+```json
+"seg": {"state": "signing", "height": 0.82, "enter": 0.35, "exit": 0.25, "rest": 0.02,
+        "rest_learned": true, "still": false, "out_of_frame": false,
+        "enter_y": 0.71, "exit_y": 0.77, "ends": 3,
+        "last_end": {"t": 8.42, "kept": true, "why": "sign"}}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `state` | `rest`（手放下了）、`signing`（正在比划）、`ending`（手刚放下，约 0.25 秒内没再抬起就结束这个手势） |
+| `height` | 较高那只手腕的高度：臀部是 0，肩膀是 1 |
+| `enter` / `exit` | 开始线和放下线的高度。默认是 0.35 / 0.25；服务器发现手放得比较高（比如放在桌面上）时，会自动调高 |
+| `rest`、`rest_learned` | 服务器学到的"手放下"的高度。手在 0.45 以下静止约 0.8 秒时更新 |
+| `enter_y` / `exit_y` | 两条线在最后一帧画面里的 y 坐标（0–1，没有镜像）。可以直接画横线 |
+| `ends`、`last_end` | 到目前为止结束过几次，以及最近一次结束的时间（秒，从流开始算）和结果：`sign` 送去识别了；`too_short` 太短，忽略；`moved_to_rest` 只是把手挪到休息位置，忽略 |
+
 出错时返回 400，内容是 `{"error": "..."}`。常见原因：形状不对、文件无法解析、时间戳数量和帧数不一致。
 
 ## 4. 其他接口
@@ -142,8 +161,8 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 |---|---|
 | `GET /health` | 服务器是否正常 |
 | `GET /vocab` | 250 个词 |
-| `GET /monitor/frames?after=N` | 序号 N 之后收到的所有帧（`.npz`），给 Mac 监视器 GUI 用 |
-| `GET /monitor/results?after=N` | 序号 N 之后的所有识别结果，以及正在进行的临时猜测 |
+| `GET /monitor/frames?after=N` | 序号 N 之后收到的所有帧（`.npz`），给 Mac 监视器 GUI 用。实时流的帧还带切分状态：`seg_state`（-1 不是实时流，0 手放下，1 比划中，2 手刚放下）、`seg_height`、`seg_enter`、`seg_exit` |
+| `GET /monitor/results?after=N` | 序号 N 之后的所有识别结果，以及正在进行的临时猜测。还有 `kind: "event"` 的事件：`stream_start`（新的一段流，带 `reason`）和 `sign_dropped`（手放下了但不算手势，带 `why`） |
 
 ## 5. 上传摄像头画面（云端提取）：`POST /stream_frames`
 

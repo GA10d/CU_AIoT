@@ -53,6 +53,8 @@ class StreamUploader(threading.Thread):
         self.dropped = 0
         self.results: list[dict] = []
         self.last_response: dict = {}       # e.g. server-side extract_ms / hands for kind="jpeg"
+        self.seg: dict = {}                 # server's segmenter: state, thresholds, line y, ...
+        self.events: deque = deque(maxlen=20)   # ("new_stream", reason) / ("end", last_end)
 
     # --- called from the capture loop --------------------------------------------------
     def put(self, item, t: float):
@@ -128,6 +130,12 @@ class StreamUploader(threading.Thread):
         self.last_response = res
         self.sent += len(batch)
         self.partial, self.active = res.get("partial"), bool(res.get("active"))
+        if res.get("new_stream"):
+            self.events.append(("new_stream", res["new_stream"]))
+        seg = res.get("seg") or {}
+        if seg.get("ends", 0) > self.seg.get("ends", 0) and seg.get("last_end"):
+            self.events.append(("end", seg["last_end"]))   # hands went down (sign or not)
+        self.seg = seg
         self._handle(res.get("results", []))
 
     def _handle(self, results: list[dict]):
