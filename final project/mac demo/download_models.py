@@ -6,6 +6,7 @@
   https://huggingface.co/sign/kaggle-asl-signs-1st-place (MIT) -> models/islr/
 """
 
+import argparse
 import urllib.request
 from pathlib import Path
 
@@ -25,12 +26,19 @@ FILES = [  # (source url, destination relative to models/)
 ]
 OUT = Path(__file__).resolve().parent / "models"
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--words-only", action="store_true", help="Download only the isolated sign model and labels")
+args = parser.parse_args()
 for url, rel in FILES:
+    if args.words_only and not rel.startswith("islr/"):
+        continue
     dest = OUT / rel
     if dest.exists() and dest.stat().st_size > 0:
         print(f"ok      {rel}")
         continue
     dest.parent.mkdir(parents=True, exist_ok=True)
     print(f"fetch   {rel}")
-    urllib.request.urlretrieve(url, dest)
+    partial = dest.with_suffix(dest.suffix + ".part")
+    urllib.request.urlretrieve(url, partial)
+    partial.replace(dest)
 print("done ->", OUT)
