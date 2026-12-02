@@ -12,12 +12,18 @@ For live streams it also shows how the server cuts signs: the start line and the
 put-down line (from the wrist height thresholds, which adapt to where the hands rest),
 whether the server thinks the hands are down, signing, or just lowered, and when a new
 stream starts or a movement is ignored.
+
+Test mode (switch at the top right, "PopSign 测试"): pick a word, and a random clip of a real signer from the PopSign
+dataset (the model's own vocabulary source) is downloaded, uploaded to the server as JPEG
+frames exactly like the Raspberry Pi does (/stream_frames), and played back once with the
+keypoints the server extracted, followed by the server's answer.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import urllib.parse
 import math
 import sys
 import time
@@ -27,11 +33,13 @@ from collections import deque
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPalette, QPen
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                               QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPalette, QPen
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                               QPushButton, QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout,
+                               QWidget)
 
+import popsign
 import skeleton as S
 
 DEFAULT_SERVER = "http://localhost:5000"
@@ -63,6 +71,10 @@ STREAM_REASONS = {"reset": "设备开始或重连", "idle": "超过 5 秒没收�
                   "first": "第一次收到这台设备"}
 DROP_REASONS = {"too_short": "动作太短，忽略", "moved_to_rest": "只是把手放到休息位置，忽略"}
 NO_SEG = (-1, float("nan"), float("nan"), float("nan"))
+TEST_DEVICE = "mac-test"          # device name the test mode streams as
+TEST_JPEG_WIDTH = 640             # same as the Raspberry Pi uploader's default
+TEST_JPEG_QUALITY = 70
+TEST_DISPLAY_HEIGHT = 720         # video frames kept for display
 
 
 # --------------------------------------------------------------------------------------
@@ -133,6 +145,327 @@ class FeedWorker(QThread):
 
 
 # --------------------------------------------------------------------------------------
+# Test mode: a PopSign clip -> server (like the Pi) -> keypoints + answer
+# --------------------------------------------------------------------------------------
+
+class TestWorker(QThread):
+    progress = Signal(str)
+    clip_started = Signal(int)        # server clip id: hide it from the live view
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, server: str, word: str, split: str, avoid_signer: str | None):
+        super().__init__()
+        self.server, self.word, self.split, self.avoid = server.rstrip("/"), word, split, avoid_signer
+
+    def _req(self, path: str, data: bytes | None = None, timeout: float = 30.0):
+        req = urllib.request.Request(self.server + path, data=data, method="POST" if data is not None else "GET",
+                                     headers={"Content-Type": "application/octet-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            try:
+                return json.dumps({"http_error": e.code, **json.loads(body)}).encode()
+            except ValueError:
+                raise OSError(f"HTTP {e.code} from {path.split('?')[0]}") from None
+
+    def _json(self, path: str, data: bytes | None = None, timeout: float = 30.0) -> dict:
+        return json.loads(self._req(path, data, timeout))
+
+    def run(self):
+        try:
+            self.done.emit(self._run())
+        except Exception as e:  # noqa: BLE001 - shown in the panel
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+    def _run(self) -> dict:
+        import cv2   # only the test mode needs OpenCV
+        t_start = time.time()
+        clips = popsign.index(self.word, self.split, progress=lambda i, n: self.progress.emit(
+            f"读取 PopSign 目录 {i}/{n}…"))
+        if not clips:
+            raise OSError(f"PopSign has no {self.split} clips for {self.word!r}")
+        clip = popsign.pick(clips, self.avoid)
+        self.progress.emit(f"下载一段视频（{clip['size'] / 1e6:.1f} MB）…")
+        path = popsign.fetch(self.word, clip, self.split)
+
+        cap = cv2.VideoCapture(str(path))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        images, jpegs, times = [], [], []
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            h, w = bgr.shape[:2]
+            small = cv2.resize(bgr, (TEST_JPEG_WIDTH, round(h * TEST_JPEG_WIDTH / w)),
+                               interpolation=cv2.INTER_AREA) if w > TEST_JPEG_WIDTH else bgr
+            jpegs.append(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, TEST_JPEG_QUALITY])[1].tobytes())
+            disp = cv2.cvtColor(cv2.resize(bgr, (round(w * TEST_DISPLAY_HEIGHT / h), TEST_DISPLAY_HEIGHT),
+                                           interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+            images.append(QImage(disp.data, disp.shape[1], disp.shape[0], disp.strides[0],
+                                 QImage.Format_RGB888).copy())
+            times.append(len(times) / fps)
+        cap.release()
+        if not jpegs:
+            raise OSError(f"could not decode {path.name}")
+        aspect = images[0].width() / images[0].height()
+
+        # stream it like the Pi: JPEG batches to /stream_frames, then /stream/end
+        last_seq = int(self._json("/monitor/results?after=999999999999")["last_seq"])
+        base = time.time()
+        ts = np.array(times) + base
+        q = urllib.parse.urlencode({"device": TEST_DEVICE, "k": 5})
+        clip_id = None
+        t_up = time.time()
+        for i in range(0, len(jpegs), 30):
+            self.progress.emit(f"上传到云端 {min(i + 30, len(jpegs))}/{len(jpegs)} 帧…")
+            batch = jpegs[i:i + 30]
+            buf = io.BytesIO()
+            np.savez(buf, jpeg=np.frombuffer(b"".join(batch), np.uint8),
+                     sizes=np.array([len(j) for j in batch], np.int64), timestamps=ts[i:i + 30])
+            res = self._json(f"/stream_frames?{q}" + ("&reset=1" if i == 0 else ""), buf.getvalue())
+            if "error" in res:
+                raise OSError(f"server: {res['error']}")
+            if clip_id is None:
+                clip_id = int(res["clip"])
+                self.clip_started.emit(clip_id)
+        self.progress.emit("云端提取关键点、切分、识别…")
+        end = self._json(f"/stream/end?{q}", b"", timeout=120)
+        stream_results = end.get("results", [])
+        t_cloud = time.time() - t_up
+
+        # the keypoints the server extracted (from its monitor feed)
+        frames, after = [], last_seq
+        for _ in range(20):
+            d = np.load(io.BytesIO(self._req(f"/monitor/frames?after={after}")))
+            if len(d["seq"]):
+                after = int(d["seq"][-1])
+                mine = d["clip"] == clip_id
+                for k in np.flatnonzero(mine):
+                    seg = (float(d["seg_state"][k]), float(d["seg_height"][k]),
+                           float(d["seg_enter"][k]), float(d["seg_exit"][k])) if "seg_state" in d.files else NO_SEG
+                    frames.append((float(d["ts"][k]), d["landmarks"][k].astype(np.float32), seg))
+            if len(frames) >= len(jpegs) or not len(d["seq"]):
+                break
+        if not frames:
+            raise OSError("server returned no keypoints for this clip")
+
+        # the same keypoints as one sign, without segmentation (separates the two failures)
+        buf = io.BytesIO()
+        np.savez(buf, landmarks=np.stack([f[1] for f in frames]).astype(np.float16),
+                 timestamps=np.array([f[0] for f in frames]))
+        whole = self._json(f"/predict?{q}&monitor=0", buf.getvalue())
+
+        # pair each keypoint frame with its video frame
+        out = []
+        for t, lm, seg in frames:
+            i = int(np.argmin(np.abs(ts - t)))
+            out.append((t - base, lm, seg, images[i]))
+        return {"word": self.word, "split": self.split, "clip": clip, "signer": popsign.signer_of(clip["name"]),
+                "frames": out, "aspect": aspect, "n_sent": len(jpegs), "stream": stream_results,
+                "whole": whole, "cloud_s": t_cloud, "total_s": time.time() - t_start,
+                "kb_per_frame": sum(map(len, jpegs)) / len(jpegs) / 1024}
+
+
+class TestPage(QWidget):
+    """Test mode: left = the clip with the server's keypoints, right = vocabulary, controls,
+    the answer and a log of the tests."""
+    play = Signal(str, str)           # word, split
+    replay = Signal()
+
+    def __init__(self):
+        super().__init__()
+        # left: clip + skeleton
+        self.view = SkeletonView()
+        self.view.placeholder = "在右边选一个词，双击播放"
+        self.view.aspect = 9 / 16
+        self.status = QLabel("双击单词，或者选中后点「播放」。")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("font-size: 15px; padding: 4px;")
+        self.replay_btn = QPushButton("重播这一段")
+        self.replay_btn.setEnabled(False)
+        self.replay_btn.clicked.connect(self.replay)
+        srow = QHBoxLayout()
+        srow.addWidget(self.status, 1)
+        srow.addWidget(self.replay_btn)
+        left = QVBoxLayout()
+        left.addWidget(self.view, 1)
+        left.addLayout(srow)
+
+        # right: vocabulary + controls
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索单词…")
+        self.search.textChanged.connect(self._filter)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _: self._play())
+        self.count = QLabel("")
+        self.count.setStyleSheet("color: #888;")
+        self.split = QComboBox()
+        self.split.addItem("test（测试集）", "test")
+        self.split.addItem("val（验证集）", "val")
+        self.split.addItem("train（训练集，模型多半见过）", "train")
+        self.split.setToolTip("test / val 是测试集、验证集；train 很可能是模型训练用过的视频，准确率会偏高")
+        self.go = QPushButton("播放随机一段")
+        self.go.clicked.connect(self._play)
+        self.rand = QPushButton("随机一个词")
+        self.rand.clicked.connect(self._random)
+        brow = QVBoxLayout()
+        brow.addWidget(self.go)
+        brow.addWidget(self.rand)
+        vocab = QVBoxLayout()
+        vocab.addWidget(QLabel("词表（模型认识的 250 个词）"))
+        vocab.addWidget(self.search)
+        vocab.addWidget(self.list, 1)
+        vocab.addWidget(self.count)
+        vocab.addWidget(QLabel("数据集划分"))
+        vocab.addWidget(self.split)
+        vocab.addLayout(brow)
+
+        # right: answer
+        self.answer = QLabel("")
+        self.answer.setStyleSheet("color: #aaa; font-size: 15px;")
+        self.word = QLabel("—")
+        self.word.setStyleSheet("font-size: 40px; font-weight: bold;")
+        self.detail = QLabel("")
+        self.detail.setWordWrap(True)
+        self.detail.setTextFormat(Qt.RichText)
+        self.bars = TopBars()
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("color: #888;")
+        self.score = QLabel("")
+        self.score.setStyleSheet("color: #bbb;")
+        self.log = QListWidget()
+        credit = QLabel("视频：<a style='color:#7aa7ff' href='https://signdata.cc.gatech.edu/view/datasets/"
+                        "popsign_v1_0/'>PopSign ASL v1.0</a>（Georgia Tech，CC BY 4.0）")
+        credit.setOpenExternalLinks(True)
+        credit.setStyleSheet("color: #888; font-size: 11px;")
+        res = QVBoxLayout()
+        res.addWidget(QLabel("识别结果"))
+        res.addWidget(self.answer)
+        res.addWidget(self.word)
+        res.addWidget(self.detail)
+        res.addWidget(self.bars)
+        res.addWidget(self.info)
+        res.addWidget(self.score)
+        res.addWidget(QLabel("测试记录"))
+        res.addWidget(self.log, 1)
+        res.addWidget(credit)
+
+        right = QHBoxLayout()
+        vw, rw = QWidget(), QWidget()
+        vw.setLayout(vocab)
+        rw.setLayout(res)
+        right_split = QSplitter()             # vocabulary | answer, side by side
+        right_split.addWidget(vw)
+        right_split.addWidget(rw)
+        right_split.setSizes([230, 370])
+        right.addWidget(right_split)
+
+        split = QSplitter()
+        lw, rw2 = QWidget(), QWidget()
+        lw.setLayout(left)
+        rw2.setLayout(right)
+        split.addWidget(lw)
+        split.addWidget(rw2)
+        split.setSizes([620, 660])
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(split)
+        self.n = self.ok_stream = self.ok_whole = 0
+
+    def set_words(self, words: list[dict]):
+        self.list.clear()
+        for w in words:
+            item = QListWidgetItem(w["label"] if w["label"] == w["word"] else f"{w['label']}  ({w['word']})")
+            item.setData(Qt.UserRole, w["word"])
+            self.list.addItem(item)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+        self.count.setText(f"共 {self.list.count()} 个词")
+
+    def _filter(self, text: str):
+        text = text.strip().lower()
+        shown = 0
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            hide = bool(text) and text not in item.text().lower()
+            item.setHidden(hide)
+            shown += not hide
+        self.count.setText(f"共 {shown} 个词")
+
+    def _random(self):
+        visible = [i for i in range(self.list.count()) if not self.list.item(i).isHidden()]
+        if visible:
+            import random
+            self.list.setCurrentRow(random.choice(visible))
+            self.list.scrollToItem(self.list.currentItem())
+            self._play()
+
+    def _play(self):
+        item = self.list.currentItem()
+        if item is not None and self.go.isEnabled():
+            self.play.emit(item.data(Qt.UserRole), self.split.currentData())
+
+    def set_busy(self, busy: bool, text: str = ""):
+        self.go.setEnabled(not busy)
+        self.rand.setEnabled(not busy)
+        self.replay_btn.setEnabled(not busy and self.replay_btn.property("ready") is True)
+        if text:
+            self.status.setText(text)
+
+    def show_playing(self, info: dict):
+        self.answer.setText(f"正确答案：<b>{info['word']}</b>")
+        self.answer.setTextFormat(Qt.RichText)
+        self.word.setText("…")
+        self.word.setStyleSheet("font-size: 40px; font-weight: bold; color: #888;")
+        self.detail.setText("")
+        self.bars.set_items([])
+        self.info.setText(f"签名者 {info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}")
+        self.view.caption = ""
+
+    def show_result(self, tp: dict, record: bool):
+        want = tp["word"]
+        signs = [r for r in tp["stream"] if r.get("word")]
+        best = max(signs, key=lambda r: r.get("prob", 0)) if signs else None
+        whole = tp["whole"] if tp["whole"].get("word") else None
+        s_ok = best is not None and best["word"] == want
+        w_ok = whole is not None and whole["word"] == want
+        main, ok = (best, s_ok) if best else (whole, w_ok)
+
+        def mark(good):
+            return "<span style='color:#5c5'>✓</span>" if good else "<span style='color:#e66'>✗</span>"
+
+        def desc(r):
+            return f"{r['label']} {r['prob']:.0%}" if r else "（没有结果）"
+        label = main["label"] if main else "（没有结果）"
+        self.word.setText(label + (" ✓" if ok else " ✗"))
+        self.word.setStyleSheet(f"font-size: 40px; font-weight: bold; color: {'#5c5' if ok else '#e66'};")
+        self.detail.setText(
+            f"{mark(s_ok)} 流式（和树莓派一样，服务器切分）：{'、'.join(desc(r) for r in signs) or '没切出手势'}<br>"
+            f"{mark(w_ok)} 整段识别（不切分）：{desc(whole)}")
+        self.bars.set_items([(t["label"], t["prob"]) for t in (main or {}).get("top", [])])
+        self.info.setText(f"签名者 {tp['signer']} · {tp['split']} · {tp['n_sent']} 帧，每帧 {tp['kb_per_frame']:.0f} KB"
+                          f" · 云端用时 {tp['cloud_s']:.1f} s\n{tp['clip']['name'].split('/')[-1]}")
+        self.view.caption, self.view.caption_dim = label, not ok
+        self.view.update()
+        self.replay_btn.setProperty("ready", True)
+        if record:
+            self.n += 1
+            self.ok_stream += s_ok
+            self.ok_whole += w_ok
+            self.score.setText(f"已测 {self.n} 段 · 流式对 {self.ok_stream} 段（{self.ok_stream / self.n:.0%}）"
+                               f" · 整段对 {self.ok_whole} 段（{self.ok_whole / self.n:.0%}）")
+            item = QListWidgetItem(f"{time.strftime('%H:%M:%S')}  {want:<12} 流式 "
+                                   f"{best['label'] if best else '—'} {'✓' if s_ok else '✗'} · 整段 "
+                                   f"{whole['label'] if whole else '—'} {'✓' if w_ok else '✗'} · 签名者 {tp['signer']}")
+            item.setForeground(QColor(120, 200, 140) if s_ok else QColor(230, 120, 120))
+            self.log.insertItem(0, item)
+
+
+# --------------------------------------------------------------------------------------
 # Drawing helpers
 # --------------------------------------------------------------------------------------
 
@@ -183,11 +516,14 @@ class SkeletonView(QWidget):
         self.caption_dim = False
         self.seg = NO_SEG            # (state, height, enter, exit) of the shown frame
         self.show_seg = True
+        self.image: QImage | None = None   # test mode: the video frame behind the skeleton
+        self.placeholder = "等待数据…"
         self.flash_text, self.flash_color, self.flash_until = "", C_TEXT, 0.0
         self.setMinimumSize(480, 360)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
-    def set_frame(self, lm: np.ndarray, seg=NO_SEG):
+    def set_frame(self, lm: np.ndarray, seg=NO_SEG, image: QImage | None = None):
+        self.image = image
         state, prev = int(seg[0]), int(self.seg[0])
         if prev in (1, 2) and state == 0:
             self.flash("手已放下 → 识别这个手势", C_REST, 1.2)
@@ -212,6 +548,14 @@ class SkeletonView(QWidget):
         qp.setRenderHint(QPainter.Antialiasing)
         qp.fillRect(self.rect(), C_BG)
         r = self._rect()
+        if self.image is not None:
+            qp.save()
+            if self.mirror:
+                qp.translate(r.left() + r.right(), 0)
+                qp.scale(-1, 1)
+            qp.drawImage(r, self.image)
+            qp.restore()
+            qp.fillRect(r, QColor(0, 0, 0, 90))      # dim it so the skeleton stands out
         qp.setPen(QPen(C_GRID, 1))
         qp.setBrush(Qt.NoBrush)
         qp.drawRect(r)
@@ -221,7 +565,9 @@ class SkeletonView(QWidget):
             return QPointF(r.left() + x * r.width(), r.top() + p[1] * r.height())
 
         lm = self.frame
-        idle = time.time() - self.last_update > IDLE_AFTER
+        idle = time.time() - self.last_update > IDLE_AFTER and self.image is None
+        if self.image is not None:
+            qp.setClipRect(r)       # keypoints guessed outside the video stay outside
         if lm is not None:
             qp.setOpacity(0.35 if idle else 1.0)
             if self.show_face:
@@ -238,6 +584,7 @@ class SkeletonView(QWidget):
             qp.setOpacity(1.0)
             if self.show_seg and not idle:
                 self._draw_segmenter(qp, r, lm, to_xy)
+        qp.setClipping(False)
 
         if self.flash_text and time.time() < self.flash_until:
             qp.setFont(font(18, bold=True))
@@ -252,7 +599,7 @@ class SkeletonView(QWidget):
         if idle:
             qp.setPen(C_DIM)
             qp.setFont(font(16))
-            qp.drawText(r, Qt.AlignCenter, "等待数据…" if lm is None else "（没有新数据）")
+            qp.drawText(r, Qt.AlignCenter, self.placeholder if lm is None else "（没有新数据）")
 
         if self.caption:
             qp.setFont(font(34, bold=True, italic=self.caption_dim))
@@ -481,7 +828,7 @@ class MainWindow(QMainWindow):
         self.mirror.toggled.connect(self._set_mirror)
         self.face = QCheckBox("显示脸部")
         self.face.setChecked(True)
-        self.face.toggled.connect(lambda v: setattr(self.view, "show_face", v))
+        self.face.toggled.connect(self._set_show_face)
         self.segcheck = QCheckBox("显示切分线")
         self.segcheck.setChecked(True)
         self.segcheck.toggled.connect(self._set_show_seg)
@@ -490,11 +837,26 @@ class MainWindow(QMainWindow):
         top.addWidget(self.url, 1)
         top.addWidget(self.connect_btn)
         top.addWidget(self.conn_label, 1)
-        top.addWidget(QLabel("画面比例"))
+        top.addWidget(QLabel("画面比例"))   # itemAt(4): hidden in test mode
         top.addWidget(self.aspect)
         top.addWidget(self.mirror)
         top.addWidget(self.face)
         top.addWidget(self.segcheck)
+        top.addSpacing(12)
+        self.mode_live = QPushButton("实时监视")
+        self.mode_test = QPushButton("PopSign 测试")
+        for btn in (self.mode_live, self.mode_test):
+            btn.setCheckable(True)
+            btn.setStyleSheet("QPushButton { padding: 4px 12px; } "
+                              "QPushButton:checked { background: #3d6fb4; color: white; font-weight: bold; }")
+            top.addWidget(btn)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.mode_live, 0)
+        self.mode_group.addButton(self.mode_test, 1)
+        self.mode_live.setChecked(True)
+        self.mode_group.idToggled.connect(lambda i, on: on and self._set_mode(i == 1))
+        self.aspect_label = top.itemAt(4).widget()
 
         # left: body view + caption strip
         self.view = SkeletonView()
@@ -538,9 +900,15 @@ class MainWindow(QMainWindow):
         split.addWidget(lw)
         split.addWidget(rw)
         split.setSizes([800, 480])
+        self.test_page = TestPage()
+        self.test_page.play.connect(self._start_test)
+        self.test_page.replay.connect(self._replay_test)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(split)
+        self.stack.addWidget(self.test_page)
         root = QVBoxLayout()
         root.addLayout(top)
-        root.addWidget(split, 1)
+        root.addWidget(self.stack, 1)
         central = QWidget()
         central.setLayout(root)
         self.setCentralWidget(central)
@@ -557,9 +925,20 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._tick)
         self.timer.start(15)
 
+        # test mode
+        self.test_mode = False
+        self.test_worker: TestWorker | None = None
+        self.test_play: dict | None = None    # clip being played back
+        self.last_test: dict | None = None
+        self.hidden_clips: set[int] = set()   # test clips: not shown as live data
+        self.last_signer: str | None = None
+        self.vocab_loaded = False
+
         self.worker: FeedWorker | None = None
         self._set_aspect(self.aspect.currentText())
         self.reconnect()
+        if self.settings.value("mode", "live") == "test":
+            self.mode_test.setChecked(True)
 
     # --- connection -------------------------------------------------------------------
     def reconnect(self):
@@ -587,8 +966,12 @@ class MainWindow(QMainWindow):
 
     # --- data in ------------------------------------------------------------------------
     def _on_frames(self, clip, ts, lm, seg):
+        if self.test_mode:          # live view hidden: don't queue
+            return
         now = time.time()
         for c, t, f, sg in zip(clip.tolist(), ts.tolist(), lm, seg):
+            if c in self.hidden_clips:
+                continue
             self.clip_t0.setdefault(c, t)
             self.clip_wall.setdefault(c, now)
             self.queue.append((c, t, f, sg, now))
@@ -596,7 +979,13 @@ class MainWindow(QMainWindow):
             self.queue.popleft()
 
     def _on_results(self, results: list, initial: bool):
+        results = [r for r in results if r.get("clip") not in self.hidden_clips
+                   and r.get("device") != TEST_DEVICE]
         if initial:   # results from before we connected: history list only
+            for r in results:
+                self._add_history(r)
+            return
+        if self.test_mode:          # keep the live history up to date, nothing else
             for r in results:
                 self._add_history(r)
             return
@@ -605,7 +994,7 @@ class MainWindow(QMainWindow):
             self.pending.append((now, r))
 
     def _on_partial(self, partial: dict):
-        self.partial = partial
+        self.partial = {d: p for d, p in partial.items() if d != TEST_DEVICE}
 
     # --- playback -----------------------------------------------------------------------
     def _lag(self, clip: int, t: float, arrived: float, now: float) -> float:
@@ -617,6 +1006,12 @@ class MainWindow(QMainWindow):
 
     def _tick(self):
         now = time.time()
+        if self.test_mode:
+            if self.test_play is not None:
+                self._tick_test(now)
+            elif now - self.test_page.view.last_update > IDLE_AFTER:
+                self.test_page.view.update()
+            return
         shown = None
         while self.queue:
             clip, t, f, sg, arrived = self.queue[0]
@@ -710,6 +1105,77 @@ class MainWindow(QMainWindow):
         while self.history.count() > 200:
             self.history.takeItem(self.history.count() - 1)
 
+    # --- test mode ----------------------------------------------------------------------
+    def _set_mode(self, test: bool):
+        self.test_mode = test
+        self.settings.setValue("mode", "test" if test else "live")
+        self.stack.setCurrentIndex(1 if test else 0)
+        self.aspect.setVisible(not test)
+        self.aspect_label.setVisible(not test)
+        if test:
+            self.queue.clear()
+            self.pending.clear()
+            if not self.vocab_loaded:
+                self._load_vocab()
+        else:
+            self.test_play = None
+            self.cur_clip = -1
+
+    def _load_vocab(self):
+        page = self.test_page
+        try:
+            with urllib.request.urlopen(self.url.text().rstrip("/") + "/vocab", timeout=5) as r:
+                words = json.loads(r.read())["words"]
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            page.set_busy(False, f"读取词表失败（{getattr(e, 'reason', e)}）。检查服务器地址后，再切换一次模式。")
+            return
+        words.sort(key=lambda w: w["label"].lower())
+        page.set_words(words)
+        self.vocab_loaded = True
+
+    def _start_test(self, word: str, split: str):
+        if self.test_worker is not None and self.test_worker.isRunning():
+            return
+        page = self.test_page
+        self.test_play = None
+        page.set_busy(True, f"{word}：准备中…")
+        w = TestWorker(self.url.text(), word, split, self.last_signer)
+        w.progress.connect(lambda m: page.set_busy(True, f"{word}：{m}"))
+        w.clip_started.connect(self.hidden_clips.add)
+        w.done.connect(self._test_ready)
+        w.failed.connect(lambda m: page.set_busy(False, f"失败：{m}"))
+        self.test_worker = w
+        w.start()
+
+    def _test_ready(self, info: dict, replay: bool = False):
+        self.last_signer = info["signer"]
+        self.last_test = info
+        page = self.test_page
+        page.set_busy(True, f"{info['word']}：播放中（签名者 {info['signer']}，{len(info['frames'])} 帧）…")
+        page.view.aspect = info["aspect"]
+        page.show_playing(info)
+        self.test_play = {**info, "start": time.time(), "i": -1, "replay": replay}
+
+    def _replay_test(self):
+        if self.last_test is not None and self.test_play is None:
+            self._test_ready(self.last_test, replay=True)
+
+    def _tick_test(self, now: float):
+        tp = self.test_play
+        el = now - tp["start"]
+        frames = tp["frames"]
+        i = tp["i"]
+        while i + 1 < len(frames) and frames[i + 1][0] - frames[0][0] <= el:
+            i += 1
+        if i != tp["i"] and i >= 0:
+            tp["i"] = i
+            _, lm, seg, img = frames[i]
+            self.test_page.view.set_frame(lm, seg, img)
+        if el > frames[-1][0] - frames[0][0] + 0.1:
+            self.test_play = None
+            self.test_page.show_result(tp, record=not tp["replay"])
+            self.test_page.set_busy(False, "播放完了。可以重播，或者选下一个词。")
+
     # --- options ------------------------------------------------------------------------
     def _set_aspect(self, text: str):
         a, b = (float(v) for v in text.split(":"))
@@ -717,12 +1183,18 @@ class MainWindow(QMainWindow):
             w.aspect = a / b
             w.update()
 
+    def _set_show_face(self, on: bool):
+        for v in (self.view, self.test_page.view):
+            v.show_face = on
+            v.update()
+
     def _set_show_seg(self, on: bool):
-        self.view.show_seg = on
-        self.view.update()
+        for v in (self.view, self.test_page.view):
+            v.show_seg = on
+            v.update()
 
     def _set_mirror(self, on: bool):
-        for w in (self.view, self.left_hand, self.right_hand):
+        for w in (self.view, self.left_hand, self.right_hand, self.test_page.view):
             w.mirror = on
             w.update()
 

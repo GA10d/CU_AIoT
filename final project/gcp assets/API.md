@@ -73,7 +73,7 @@ sc.close()                            # 结束时调用，把正在比的那个�
 - 每次上传的返回里还有：
   - `partial`：正在比的手势的临时猜测；
   - `active`：当前是否正在比划。
-- 每次上传的返回里还有 `seg`（服务器切分手势的状态，见下面）和 `new_stream`（这次上传是否开始了新的一段流，以及原因：`reset` / `idle` / `clock` / `first`，否则为 null）。
+- 每次上传的返回里还有 `clip`（这段流在监视接口里的编号）、`seg`（服务器切分手势的状态，见下面）和 `new_stream`（这次上传是否开始了新的一段流，以及原因：`reset` / `idle` / `clock` / `first`，否则为 null）。
 - `StreamClient` 的上传在调用者的线程里进行。如果网络慢、拖慢了摄像头循环，就把 `add()` 放到单独的线程里。
 - 一个 `device` 超过 5 秒没有发数据，下次上传就会当成新的一段流。
 
@@ -102,6 +102,7 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 | `k` | 5 | 返回前几个候选，上限 20 |
 | `device` | 客户端 IP | 设备名。在 `/stream` 里区分不同的流，监视器里也会显示 |
 | `reset` | 0 | 仅 `/stream`：设为 1 表示开始一段新的流 |
+| `monitor` | 1 | 仅 `/predict`：设为 0 时不进监视接口（Mac GUI 的测试模式用它做"整段识别"对照） |
 
 ### 返回
 

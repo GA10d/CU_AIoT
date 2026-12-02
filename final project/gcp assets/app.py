@@ -224,13 +224,16 @@ def predict():
     lm, ts, fps, body = read_request()
     ts = _timestamps(lm, ts, fps)
     device = _device(body)
-    clip = monitor.new_clip()
-    monitor.add_frames(clip, lm, ts)
+    show = str(_param("monitor", body) or "1").lower() not in ("0", "false")
+    if show:   # monitor=0: keep a check request out of the monitor GUI
+        clip = monitor.new_clip()
+        monitor.add_frames(clip, lm, ts)
 
     r = recognize(lm, ts, _top_k(body))
     res = result_json(r)
-    monitor.add_result(kind="predict", device=device, clip=clip,
-                       start_s=0.0, end_s=round(float(ts[-1] - ts[0]), 3), **res)
+    if show:
+        monitor.add_result(kind="predict", device=device, clip=clip,
+                           start_s=0.0, end_s=round(float(ts[-1] - ts[0]), 3), **res)
     out = _with_warnings({**res, "frames_in": len(lm)}, ts)
     out["total_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     app.logger.info("predict %s %d frames -> %s %.2f", device, len(lm), r.word, r.prob)
@@ -476,7 +479,7 @@ def _seg_json(st: StreamState) -> dict:
 def _stream_reply(st: StreamState, **fields):
     new, st.new_reason = st.new_reason, None
     return jsonify(results=fields.pop("results"), active=st.seg.active, partial=st.partial,
-                   seg=_seg_json(st), new_stream=new, **fields)
+                   seg=_seg_json(st), new_stream=new, clip=st.clip, **fields)
 
 
 @app.post("/stream")
@@ -531,7 +534,7 @@ def stream_end():
         st = streams.pop(device, None)
     if st is None:
         return jsonify(results=[])
-    st.drain()
+    st.drain(timeout=60)
     with st.lock:
         done = st.seg.flush()
         finished = [_finish(st, device, done, _top_k(body))] if done is not None else []
