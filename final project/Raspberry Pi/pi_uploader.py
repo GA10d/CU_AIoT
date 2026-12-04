@@ -16,8 +16,6 @@ Runs on Windows, macOS and Raspberry Pi OS 64-bit.
     python pi_uploader.py --no-preview                 # headless Raspberry Pi (results printed)
     python pi_uploader.py --picamera                   # Raspberry Pi Camera Module (picamera2)
     python pi_uploader.py --video clip.mp4             # replay a video file instead of a camera
-    python pi_uploader.py --speak                      # read each word aloud (Piper TTS)
-    python pi_uploader.py --speak --audio-device plughw:CARD=Device   # ... on this ALSA card
 
 The preview shows how the server splits the signs: a green start line and an orange
 put-down line (the wrist must rise above the first to start a sign and drop below the
@@ -214,28 +212,17 @@ def main():
     ap.add_argument("--jpeg-quality", type=int, default=70, help="cloud mode: JPEG quality 1-100")
     ap.add_argument("--chunk", type=int, default=5, help="frames per upload")
     ap.add_argument("--no-preview", action="store_true", help="no window (headless Pi)")
+    ap.add_argument("--follow-pan", action="store_true", help="track one face horizontally using BCM18 on the Pi")
+    ap.add_argument("--reverse-pan", action="store_true", help="reverse the pan direction for this mount")
     ap.add_argument("--save", help="local mode: also save all keypoints + timestamps to this .npz")
-    ap.add_argument("--speak", action="store_true",
-                    help="read each recognised word aloud, and the whole sentence on exit (Piper TTS)")
-    ap.add_argument("--voice", default="en_US-lessac-medium",
-                    help="Piper voice name (downloaded into models/ the first time) or a .onnx file")
-    ap.add_argument("--audio-device",
-                    help="Linux: ALSA output device, e.g. plughw:CARD=Device (list with `aplay -L`); "
-                         "default: the system default output")
-    ap.add_argument("--speak-rate", type=float, default=1.0, help="speaking speed, 1.2 = 20%% faster")
     args = ap.parse_args()
+    if args.reverse_pan and not args.follow_pan:
+        ap.error("--reverse-pan requires --follow-pan")
+    if args.video and args.follow_pan:
+        ap.error("--follow-pan requires a live camera")
     cloud = args.extract == "cloud"
     if cloud and args.save:
         ap.error("--save only works with --extract local")
-
-    speaker = None
-    if args.speak:
-        from speaker import Speaker    # needs piper-tts
-        try:
-            speaker = Speaker(args.voice, args.audio_device, args.speak_rate)
-        except (RuntimeError, OSError, ValueError) as e:
-            raise SystemExit(f"--speak: {e}")
-        speaker.start()
 
     if args.video:
         source = VideoSource(args.video)
@@ -248,8 +235,6 @@ def main():
         flag = "  (low confidence)" if r.get("low_confidence") else ""
         print(f"[{r.get('start_s', 0):6.1f}-{r.get('end_s', 0):6.1f}s] "
               f"{r.get('label') or r.get('error')}  {r.get('prob', 0):.0%}{flag}", flush=True)
-        if speaker and r.get("label") and not r.get("low_confidence"):
-            speaker.say(r["label"])
 
     print(f"server {args.server}  device {args.device!r}  extract={args.extract}")
     holistic = None
@@ -266,7 +251,11 @@ def main():
     last_word, last_word_t = "", 0.0
     note, note_t = "", 0.0           # short message: new stream / sign ended / ignored
     kb_sum, n_sent = 0.0, 0
+    tracker = None
     try:
+        if args.follow_pan:
+            from pan_tracker import PanTracker
+            tracker = PanTracker(reverse=args.reverse_pan)
         while True:
             ok, bgr, t = source.read()
             if not ok:
@@ -292,6 +281,8 @@ def main():
                     saved_ts.append(t)
 
             now = time.monotonic()
+            if tracker is not None:
+                tracker.update(bgr, now)
             if sent_now:   # fps = frames actually processed / uploaded
                 if last_t is not None:
                     inst = 1 / max(now - last_t, 1e-3)
@@ -324,6 +315,8 @@ def main():
                 status = f"{fps:4.1f} fps | {server}"
                 hands = bool(np.isfinite(pts[468:489, 0]).any() or np.isfinite(pts[522:543, 0]).any())
 
+            if tracker is not None:
+                status += f" | pan {tracker.angle} deg"
             if args.no_preview:
                 if now - last_report > 5:
                     print(status + (f" | dropped {up.dropped}" if up.dropped else ""), flush=True)
@@ -354,6 +347,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if tracker is not None:
+            tracker.close()
         source.release()
         cv2.destroyAllWindows()
         up.close()
@@ -365,10 +360,6 @@ def main():
             print(f"saved {len(saved_pts)} frames -> {args.save}")
         words = [r["label"] for r in up.results if r.get("label") and not r.get("low_confidence")]
         print(f"sent {up.sent} frames; recognised: {' '.join(words) or '(nothing)'}")
-        if speaker:
-            if words:
-                speaker.say(" ".join(words))
-            speaker.close()
 
 
 if __name__ == "__main__":
