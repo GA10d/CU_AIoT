@@ -45,7 +45,9 @@ python pi_uploader.py --no-preview             # 没接显示器时用这个，�
 
 想在本机提取关键点（`--extract local`）的话，要再装 MediaPipe：`pip install mediapipe`，而且系统必须是 64 位。第一次运行会下载模型到 `models/`，约 14 MB。
 
-### 用 USB 音箱读出识别结果（`--speak`，可选）
+### 用 USB 音箱读出句子（`--speak`，可选）
+
+服务器会把认出的手语词变成一句英文，和 ESP32 的 OLED 上显示的是同一句：匹配上模板就用模板，否则由规则语法翻译，例如 YESTERDAY PIZZA → "Yesterday I ate pizza."。加上 `--speak`，每完成一句话，树莓派就用音箱把这句英文读出来。
 
 用 [Piper](https://github.com/OHF-Voice/piper1-gpl) 离线合成语音，不需要联网（只有第一次要下载语音模型）。
 
@@ -58,8 +60,10 @@ python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device
 ```
 
 - 第一次运行会把语音 `en_US-lessac-medium` 下载到 `models/`，约 60 MB。树莓派 4 上合成一个词大约要零点几秒；嫌慢可以换小一点的 `--voice en_US-lessac-low`。
-- 每认出一个词（低置信度的不读）就读一遍；退出时再把整句读一遍。
-- 读的速度跟不上比划时，只保留最新的 3 个词，旧的丢掉，免得声音越拖越晚。
+- 一句话在手放下停 2.5 秒后结束（灯的句子比完马上结束），服务器的下一次回复里就带着这句话，于是树莓派把它读出来，同时在终端打印 `[sentence] Yesterday I ate pizza.   <- YESTERDAY PIZZA`。预览窗口里也会显示。
+- 退出时，正在比的那句话也会结束并读出来。
+- 加 `--speak-words`：每认出一个词（低置信度的不读）也马上读一遍。
+- 读的速度跟不上时，只保留最新的 3 句，旧的丢掉，免得声音越拖越晚。
 - 如果 USB 音箱已经是系统默认输出，可以不加 `--audio-device`。`--audio-device` 只在 Linux 上有效；Mac 和 Windows 用系统默认输出。
 
 ## 使用
@@ -108,7 +112,8 @@ python pi_uploader.py --extract local                  # 在本机跑 MediaPipe�
 | `--chunk` | 5 | 每次上传几帧（另外最多攒 0.2 秒就发） |
 | `--no-preview` | 关 | 不开窗口，适合没有显示器的树莓派 |
 | `--save x.npz` | — | 仅本地模式：同时保存关键点和时间戳 |
-| `--speak` | 关 | 把识别出的词读出来，退出时读整句（需要 `piper-tts`） |
+| `--speak` | 关 | 每完成一句话，把服务器生成的英文句子读出来（需要 `piper-tts`） |
+| `--speak-words` | 关 | 和 `--speak` 一起用：每个认出的词也读出来 |
 | `--voice` | `en_US-lessac-medium` | Piper 语音名（自动下载到 `models/`）或 `.onnx` 文件路径 |
 | `--audio-device` | 系统默认 | Linux：ALSA 输出设备，例如 `plughw:CARD=Device` |
 | `--speak-rate` | 1.0 | 语速，1.2 = 快 20% |
@@ -121,6 +126,8 @@ python pi_uploader.py --extract local                  # 在本机跑 MediaPipe�
 | `uploader.py` | 后台上传线程，能发 JPEG 或关键点。网络慢不会卡住摄像头；服务器断开时只保留最近 3 秒，恢复后从新的一段开始 |
 | `holistic.py` | 仅本地模式：MediaPipe Holistic → `(543, 3)`，和 Mac demo 的提取方式完全相同 |
 | `speaker.py` | `--speak` 用：后台朗读线程，Piper 合成语音后用 `aplay`（Linux）播放，不会卡住上传 |
+
+`uploader.py` 从服务器每次回复的 `sentence` 字段里取出新完成的句子（见 `../gcp assets/API.md` 第 6 节），交给 `pi_uploader.py` 去读。
 
 ## 已经测过 / 还没测过
 

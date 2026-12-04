@@ -29,7 +29,8 @@ import numpy as np
 class StreamUploader(threading.Thread):
     def __init__(self, server: str, device: str, kind: str = "keypoints", chunk: int = 5,
                  max_wait: float = 0.2, max_backlog: int = 90, timeout: float = 5.0,
-                 on_result: Callable[[dict], None] | None = None):
+                 on_result: Callable[[dict], None] | None = None,
+                 on_sentence: Callable[[dict], None] | None = None):
         super().__init__(daemon=True)
         if kind not in ("keypoints", "jpeg"):
             raise ValueError(f"unknown kind {kind!r}")
@@ -39,6 +40,7 @@ class StreamUploader(threading.Thread):
         self.device = device
         self.chunk, self.max_wait, self.timeout = chunk, max_wait, timeout
         self.on_result = on_result
+        self.on_sentence = on_sentence      # called with each sentence the server finishes
         self._buf: deque = deque(maxlen=max_backlog)
         self._cv = threading.Condition()
         self._stopping = False
@@ -55,6 +57,12 @@ class StreamUploader(threading.Thread):
         self.last_response: dict = {}       # e.g. server-side extract_ms / hands for kind="jpeg"
         self.seg: dict = {}                 # server's segmenter: state, thresholds, line y, ...
         self.events: deque = deque(maxlen=20)   # ("new_stream", reason) / ("end", last_end)
+        # the server's sentence for this device: {"pending": [words so far], "last": {...}}
+        # (gcp assets/API.md section 6); sentences = the ones finished since we started
+        self.sentence: dict = {}
+        self.sentences: list[dict] = []
+        self._last_seen = None               # "time" of the newest sentence already reported
+        self._sentence_primed = False
 
     # --- called from the capture loop --------------------------------------------------
     def put(self, item, t: float):
@@ -77,6 +85,7 @@ class StreamUploader(threading.Thread):
         try:
             res = self._post(f"/stream/end?device={urllib.parse.quote(self.device)}", b"")
             self._handle(res.get("results", []))
+            self._handle_sentence(res.get("sentence"))
             return res.get("results", [])
         except (urllib.error.URLError, OSError, ValueError) as e:
             self.error = str(e)
@@ -137,12 +146,31 @@ class StreamUploader(threading.Thread):
             self.events.append(("end", seg["last_end"]))   # hands went down (sign or not)
         self.seg = seg
         self._handle(res.get("results", []))
+        self._handle_sentence(res.get("sentence"))
 
     def _handle(self, results: list[dict]):
         for r in results:
             self.results.append(r)
             if self.on_result:
                 self.on_result(r)
+
+    def _handle_sentence(self, info: dict | None):
+        """The reply carries the device's latest finished sentence; report it once when it is new.
+        A sentence finishes on the server after a pause, so it arrives with the next reply."""
+        if not info:
+            return
+        self.sentence = info
+        last = info.get("last") or {}
+        stamp = last.get("time")
+        if not self._sentence_primed:        # left over from before we started: not ours
+            self._sentence_primed, self._last_seen = True, stamp
+            return
+        if stamp is None or stamp == self._last_seen:
+            return
+        self._last_seen = stamp
+        self.sentences.append(last)
+        if self.on_sentence:
+            self.on_sentence(last)
 
     def _post(self, path: str, data: bytes) -> dict:
         req = urllib.request.Request(self.base + path, data=data, method="POST",

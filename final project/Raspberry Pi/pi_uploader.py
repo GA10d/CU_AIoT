@@ -16,8 +16,9 @@ Runs on Windows, macOS and Raspberry Pi OS 64-bit.
     python pi_uploader.py --no-preview                 # headless Raspberry Pi (results printed)
     python pi_uploader.py --picamera                   # Raspberry Pi Camera Module (picamera2)
     python pi_uploader.py --video clip.mp4             # replay a video file instead of a camera
-    python pi_uploader.py --speak                      # read each word aloud (Piper TTS)
+    python pi_uploader.py --speak                      # read each finished sentence aloud (Piper TTS)
     python pi_uploader.py --speak --audio-device plughw:CARD=Device   # ... on this ALSA card
+    python pi_uploader.py --speak --speak-words        # ... and every recognised word as well
 
 The preview shows how the server splits the signs: a green start line and an orange
 put-down line (the wrist must rise above the first to start a sign and drop below the
@@ -216,7 +217,10 @@ def main():
     ap.add_argument("--no-preview", action="store_true", help="no window (headless Pi)")
     ap.add_argument("--save", help="local mode: also save all keypoints + timestamps to this .npz")
     ap.add_argument("--speak", action="store_true",
-                    help="read each recognised word aloud, and the whole sentence on exit (Piper TTS)")
+                    help="read each sentence aloud as the server finishes it, i.e. the English the "
+                         "server made from the signs, as on the ESP32's OLED (Piper TTS)")
+    ap.add_argument("--speak-words", action="store_true",
+                    help="with --speak: also read every recognised word as soon as it comes")
     ap.add_argument("--voice", default="en_US-lessac-medium",
                     help="Piper voice name (downloaded into models/ the first time) or a .onnx file")
     ap.add_argument("--audio-device",
@@ -248,8 +252,16 @@ def main():
         flag = "  (low confidence)" if r.get("low_confidence") else ""
         print(f"[{r.get('start_s', 0):6.1f}-{r.get('end_s', 0):6.1f}s] "
               f"{r.get('label') or r.get('error')}  {r.get('prob', 0):.0%}{flag}", flush=True)
-        if speaker and r.get("label") and not r.get("low_confidence"):
+        if speaker and args.speak_words and r.get("label") and not r.get("low_confidence"):
             speaker.say(r["label"])
+
+    def on_sentence(s):
+        # e.g. YESTERDAY PIZZA -> "Yesterday I ate pizza." (template or rule-based grammar)
+        gloss = " ".join(s.get("gloss") or s.get("words") or [])
+        print(f"[sentence] {s.get('text') or '(not understood)'}   <- {gloss.upper()}"
+              f"  ({s.get('source') or 'no match'}, {s.get('reason')})", flush=True)
+        if speaker and s.get("text"):
+            speaker.say(s["text"])
 
     print(f"server {args.server}  device {args.device!r}  extract={args.extract}")
     holistic = None
@@ -257,7 +269,7 @@ def main():
         from holistic import Holistic   # needs mediapipe
         holistic = Holistic()
     up = StreamUploader(args.server, args.device, kind="jpeg" if cloud else "keypoints",
-                        chunk=args.chunk, on_result=on_result)
+                        chunk=args.chunk, on_result=on_result, on_sentence=on_sentence)
     up.start()
 
     mirror = True
@@ -341,6 +353,12 @@ def main():
                 put_text(img, note, (10, 125), 0.6, (255, 255, 255), 2)
             if up.active and up.partial:
                 put_text(img, f"{up.partial['label']}?", (10, img.shape[0] - 60), 1.2, (180, 180, 180), 2)
+            pending = (up.sentence or {}).get("pending") or []
+            done = up.sentences[-1] if up.sentences else None
+            if pending:
+                put_text(img, "signing: " + " ".join(pending).upper(), (10, 75), 0.6, (200, 200, 200), 2)
+            elif done and done.get("text"):
+                put_text(img, done["text"], (10, 75), 0.7, (120, 230, 255), 2)
             if last_word and now - last_word_t < 4:
                 low = last_word.get("low_confidence")
                 put_text(img, f"{last_word['label']}{'?' if low else ''} {last_word['prob']:.0%}",
@@ -365,10 +383,11 @@ def main():
             print(f"saved {len(saved_pts)} frames -> {args.save}")
         words = [r["label"] for r in up.results if r.get("label") and not r.get("low_confidence")]
         print(f"sent {up.sent} frames; recognised: {' '.join(words) or '(nothing)'}")
+        said = [x["text"] for x in up.sentences if x.get("text")]
+        if said:
+            print("sentences: " + " ".join(said))
         if speaker:
-            if words:
-                speaker.say(" ".join(words))
-            speaker.close()
+            speaker.close()        # the last sentence (finished by up.close()) is still being read
 
 
 if __name__ == "__main__":
