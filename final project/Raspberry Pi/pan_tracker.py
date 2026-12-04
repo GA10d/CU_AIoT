@@ -5,19 +5,21 @@ from pathlib import Path
 import cv2
 
 
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
+INPUT_SIZE = (320, 240)
+
+
+def face_detector():
+    if not MODEL_PATH.is_file():
+        raise RuntimeError(f"YuNet model missing: {MODEL_PATH}")
+    return cv2.FaceDetectorYN.create(str(MODEL_PATH), "", INPUT_SIZE, 0.70)
+
+
 class PanTracker:
     def __init__(self, reverse=False):
         import pigpio
 
-        filename = "haarcascade_frontalface_default.xml"
-        directories = (getattr(getattr(cv2, "data", None), "haarcascades", ""),
-                       "/usr/share/opencv4/haarcascades")
-        cascade = next((Path(d) / filename for d in directories if (Path(d) / filename).is_file()), None)
-        if cascade is None:
-            raise RuntimeError("Face cascade missing: install opencv-data")
-        self.detector = cv2.CascadeClassifier(str(cascade))
-        if self.detector.empty():
-            raise RuntimeError(f"Cannot load {cascade}")
+        self.detector = face_detector()
         self.pi = pigpio.pi("::1", 8888)
         if not self.pi.connected:
             raise RuntimeError("Cannot reach pigpiod on [::1]:8888")
@@ -43,19 +45,22 @@ class PanTracker:
         if now - self.last_check > 2:
             self.direction = 0
         self.last_check = now
-        h, w = frame.shape[:2]
-        small = cv2.resize(frame, (320, max(1, round(320 * h / w))), interpolation=cv2.INTER_AREA)
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)
-        faces = self.detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(20, 20))
-        if len(faces) != 1:
+        small = cv2.resize(frame, INPUT_SIZE, interpolation=cv2.INTER_AREA)
+        _, detections = self.detector.detect(small)
+        if detections is None or len(detections) == 0:
             self.direction = 0
-            self.status = f"faces={len(faces)} hold"
+            self.status = "faces=0 hold"
             return
-        x, _, width, _ = faces[0]
-        center = (x + width / 2) / gray.shape[1]
+        faces = sorted(detections, key=lambda face: face[2] * face[3], reverse=True)
+        x, _, width, height = faces[0][:4]
+        # Prefer the foreground when another face is much smaller.
+        if len(faces) > 1 and width * height < 2.25 * faces[1][2] * faces[1][3]:
+            self.direction = 0
+            self.status = f"faces={len(faces)} ambiguous hold"
+            return
+        center = (x + width / 2) / INPUT_SIZE[0]
         direction = 1 if center > 0.65 else -1 if center < 0.35 else 0
-        info = f"faces=1 x={center:.2f}"
+        info = f"faces={len(faces)} x={center:.2f}"
         previous, self.direction = self.direction, direction
         if direction == 0:
             self.status = f"{info} centered"
