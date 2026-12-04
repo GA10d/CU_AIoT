@@ -5,3 +5,5 @@ numpy
 # mediapipe>=0.10.20
 # Only for --speak (read the words aloud). Also needs `aplay` on Linux: sudo apt install alsa-utils
 # piper-tts>=1.3
+# Only for --follow-pan (pan servo on BCM18): sudo apt install pigpio python3-pigpio
+#   and the YuNet face model in models/ (see README)

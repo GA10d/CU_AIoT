@@ -66,6 +66,29 @@ python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device
 - 读的速度跟不上时，只保留最新的 3 句，旧的丢掉，免得声音越拖越晚。
 - 如果 USB 音箱已经是系统默认输出，可以不加 `--audio-device`。`--audio-device` 只在 Linux 上有效；Mac 和 Windows 用系统默认输出。
 
+### 舵机云台跟着人转（`--follow-pan`，可选）
+
+摄像头装在一个水平转动的舵机上。加 `--follow-pan`，树莓派会在本机找画面里的人脸，让人一直待在画面中间，比手语的人走动一点也不会出画。
+
+- **接线**：舵机信号线接 **BCM18**（物理引脚 12），舵机电源和地另外接，和树莓派共地。
+- **人脸检测**：OpenCV 的 YuNet，每 0.2 秒在缩小到 320×240 的画面上检测一次，树莓派 3B 也跑得动。
+- **怎么转**：
+  - 人脸中心偏到画面左右 35% 以外，并且连着两次都偏向同一边，才转 `--pan-step` 度，默认 2°；
+  - 回到中间就停；
+  - 转动范围限制在 65°–115°。
+- **不转的情况**：画面里没有脸；或者有两张差不多大的脸，分不清谁是前面的人。
+- 装反了（人往左走，镜头往右转），加 `--reverse-pan`。
+- 终端每秒打印一次角度和状态，例如 `pan 94 deg | faces=1 x=0.72 moving`。
+
+```bash
+sudo apt install pigpio python3-pigpio     # pigpio 用 DMA 定时产生舵机脉冲，比软件 PWM 稳，舵机不抖
+sudo systemctl enable --now pigpiod        # pan_tracker.py 连接 [::1]:8888 上的 pigpiod
+mkdir -p models && wget -P models https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+python pi_uploader.py --no-preview --speak --follow-pan
+```
+
+YuNet 模型约 230 KB，放在 `models/` 里，不会提交到 git。`cv2.FaceDetectorYN` 需要 OpenCV 4.5.4 以上。
+
 ## 使用
 
 ```bash
@@ -117,6 +140,9 @@ python pi_uploader.py --extract local                  # 在本机跑 MediaPipe�
 | `--voice` | `en_US-lessac-medium` | Piper 语音名（自动下载到 `models/`）或 `.onnx` 文件路径 |
 | `--audio-device` | 系统默认 | Linux：ALSA 输出设备，例如 `plughw:CARD=Device` |
 | `--speak-rate` | 1.0 | 语速，1.2 = 快 20% |
+| `--follow-pan` | 关 | 用 BCM18 上的舵机水平跟踪人脸（需要 `pigpiod` 和 YuNet 模型，不能和 `--video` 一起用） |
+| `--reverse-pan` | 关 | 和 `--follow-pan` 一起用：反转转动方向 |
+| `--pan-step` | 2 | 每次调整转几度（1–6） |
 
 ## 文件
 
@@ -126,6 +152,7 @@ python pi_uploader.py --extract local                  # 在本机跑 MediaPipe�
 | `uploader.py` | 后台上传线程，能发 JPEG 或关键点。网络慢不会卡住摄像头；服务器断开时只保留最近 3 秒，恢复后从新的一段开始 |
 | `holistic.py` | 仅本地模式：MediaPipe Holistic → `(543, 3)`，和 Mac demo 的提取方式完全相同 |
 | `speaker.py` | `--speak` 用：后台朗读线程，Piper 合成语音后用 `aplay`（Linux）播放，不会卡住上传 |
+| `pan_tracker.py` | `--follow-pan` 用：YuNet 找人脸，通过 pigpio 控制 BCM18 上的舵机，让人保持在画面中间 |
 
 `uploader.py` 从服务器每次回复的 `sentence` 字段里取出新完成的句子（见 `../gcp assets/API.md` 第 6 节），交给 `pi_uploader.py` 去读。
 

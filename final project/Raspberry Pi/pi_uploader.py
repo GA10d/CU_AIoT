@@ -19,6 +19,7 @@ Runs on Windows, macOS and Raspberry Pi OS 64-bit.
     python pi_uploader.py --speak                      # read each finished sentence aloud (Piper TTS)
     python pi_uploader.py --speak --audio-device plughw:CARD=Device   # ... on this ALSA card
     python pi_uploader.py --speak --speak-words        # ... and every recognised word as well
+    python pi_uploader.py --follow-pan                 # pan servo on BCM18 keeps the signer's face centred
 
 The preview shows how the server splits the signs: a green start line and an orange
 put-down line (the wrist must rise above the first to start a sign and drop below the
@@ -215,6 +216,10 @@ def main():
     ap.add_argument("--jpeg-quality", type=int, default=70, help="cloud mode: JPEG quality 1-100")
     ap.add_argument("--chunk", type=int, default=5, help="frames per upload")
     ap.add_argument("--no-preview", action="store_true", help="no window (headless Pi)")
+    ap.add_argument("--follow-pan", action="store_true", help="track one face horizontally using BCM18 on the Pi")
+    ap.add_argument("--reverse-pan", action="store_true", help="reverse the pan direction for this mount")
+    ap.add_argument("--pan-step", type=int, choices=range(1, 7), default=2,
+                    help="degrees per tracking adjustment (default: 2)")
     ap.add_argument("--save", help="local mode: also save all keypoints + timestamps to this .npz")
     ap.add_argument("--speak", action="store_true",
                     help="read each sentence aloud as the server finishes it, i.e. the English the "
@@ -228,6 +233,10 @@ def main():
                          "default: the system default output")
     ap.add_argument("--speak-rate", type=float, default=1.0, help="speaking speed, 1.2 = 20%% faster")
     args = ap.parse_args()
+    if args.reverse_pan and not args.follow_pan:
+        ap.error("--reverse-pan requires --follow-pan")
+    if args.video and args.follow_pan:
+        ap.error("--follow-pan requires a live camera")
     cloud = args.extract == "cloud"
     if cloud and args.save:
         ap.error("--save only works with --extract local")
@@ -278,7 +287,11 @@ def main():
     last_word, last_word_t = "", 0.0
     note, note_t = "", 0.0           # short message: new stream / sign ended / ignored
     kb_sum, n_sent = 0.0, 0
+    tracker = None
     try:
+        if args.follow_pan:
+            from pan_tracker import PanTracker   # needs pigpio + the YuNet face model
+            tracker = PanTracker(reverse=args.reverse_pan, step_deg=args.pan_step)
         while True:
             ok, bgr, t = source.read()
             if not ok:
@@ -304,6 +317,8 @@ def main():
                     saved_ts.append(t)
 
             now = time.monotonic()
+            if tracker is not None:
+                tracker.update(bgr, now)
             if sent_now:   # fps = frames actually processed / uploaded
                 if last_t is not None:
                     inst = 1 / max(now - last_t, 1e-3)
@@ -336,8 +351,10 @@ def main():
                 status = f"{fps:4.1f} fps | {server}"
                 hands = bool(np.isfinite(pts[468:489, 0]).any() or np.isfinite(pts[522:543, 0]).any())
 
+            if tracker is not None:
+                status += f" | pan {tracker.angle} deg | {tracker.status}"
             if args.no_preview:
-                if now - last_report > 5:
+                if now - last_report > (1 if tracker is not None else 5):
                     print(status + (f" | dropped {up.dropped}" if up.dropped else ""), flush=True)
                     if fps < 6:
                         print("  warning: below 6 fps; recognition gets noticeably worse", flush=True)
@@ -372,6 +389,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if tracker is not None:
+            tracker.close()
         source.release()
         cv2.destroyAllWindows()
         up.close()

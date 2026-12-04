@@ -20,9 +20,9 @@ Sign a sentence in American Sign Language to a Raspberry Pi camera. A cloud serv
 
 ### How it works
 
-![Architecture: camera → Raspberry Pi → HTTP POST JPEG frames → GCP server (MediaPipe → segmentation → ML word model → rule-based LM) → HTTP polling commands → ESP32 → LED (PWM) and OLED (I²C); the sentence returns in the HTTP response to the Pi, which speaks it through a USB speaker](docs/architecture.png)
+![Architecture: camera → Raspberry Pi → HTTP POST JPEG frames → GCP server (MediaPipe → segmentation → ML word model → rule-based LM) → HTTP polling commands → ESP32 → LED (PWM) and OLED (I²C); the sentence returns in the HTTP response to the Pi, which speaks it through a USB speaker; the Pi turns a pan servo (PWM, GPIO18) to keep the signer's face centred](docs/architecture.png)
 
-1. **Pi**: takes pictures and uploads them; nothing heavy runs on it. A Pi 4 runs MediaPipe Holistic at only 3–4 fps, and accuracy drops sharply below about 6 fps, so keypoint extraction runs in the cloud.
+1. **Pi**: takes pictures and uploads them; nothing heavy runs on it. A Pi 4 runs MediaPipe Holistic at only 3–4 fps, and accuracy drops sharply below about 6 fps, so keypoint extraction runs in the cloud. With `--follow-pan` it also finds the signer's face (OpenCV YuNet) and turns the camera on a pan servo to keep them in the middle of the frame.
 2. **Server**:
    - extracts keypoints;
    - cuts the stream into signs when the hands go down (it learns where "down" is: standing, sitting, hands on a desk);
@@ -88,7 +88,7 @@ The monitor also has a Chinese UI (switch at the top right). These screenshots a
 | Folder | Runs on | What it does |
 |---|---|---|
 | [`gcp assets/`](gcp%20assets/README.md) | GCP VM (Ubuntu, no GPU) | Flask server: keypoints, segmentation, word model, sentence decoder, ESP32 command queue. API in [API.md](gcp%20assets/API.md) |
-| [`Raspberry Pi/`](Raspberry%20Pi/README.md) | Raspberry Pi (also Windows, macOS) | Camera uploader; `--speak` reads sentences through a USB speaker with Piper TTS |
+| [`Raspberry Pi/`](Raspberry%20Pi/README.md) | Raspberry Pi (also Windows, macOS) | Camera uploader; `--speak` reads sentences through a USB speaker with Piper TTS; `--follow-pan` keeps the signer centred with a pan servo on GPIO18 |
 | [`esp 32/`](esp%2032/README.md) | Adafruit ESP32 Feather V2, MicroPython | Lamp on GPIO25 (PWM, 4 levels), 128×64 OLED over STEMMA QT |
 | [`mac gui/`](mac%20gui/README.md) | macOS (PySide6) | Monitor: live view, sentence bar and reset, PopSign test mode, teaching mode, Chinese / English |
 | [`mac demo/`](mac%20demo/README.md) | macOS | Earlier stand-alone demo: Mac camera, fingerspelling and word recognition |
@@ -103,10 +103,10 @@ The server is deployed at `http://34.74.231.112:5000` (systemd service `asl-word
 cd ~/asl-server && bash setup_vm.sh --service
 ```
 
-**Raspberry Pi** (camera, plus speaker):
+**Raspberry Pi** (camera, speaker and pan servo; the servo needs `pigpiod` and the YuNet model, see [Raspberry Pi/README.md](Raspberry%20Pi/README.md)):
 
 ```bash
-python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device
+python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device --follow-pan
 ```
 
 **ESP32**: put Wi-Fi in `config.py`. It must be a 2.4 GHz WPA2 network; eduroam does not work. Then:
@@ -151,9 +151,9 @@ python test_server.py && python test_home.py && python test_translate.py
 
 ### 工作原理
 
-![架构：摄像头 → 树莓派 → HTTP POST 上传 JPEG 画面 → GCP 服务器（MediaPipe → 切分 → 机器学习单词模型 → 规则语言模型）→ ESP32 通过 HTTP 轮询取命令 → LED（PWM）和 OLED（I²C）；句子随 HTTP 回复返回树莓派，由 USB 音箱读出](docs/architecture.png)
+![架构：摄像头 → 树莓派 → HTTP POST 上传 JPEG 画面 → GCP 服务器（MediaPipe → 切分 → 机器学习单词模型 → 规则语言模型）→ ESP32 通过 HTTP 轮询取命令 → LED（PWM）和 OLED（I²C）；句子随 HTTP 回复返回树莓派，由 USB 音箱读出；树莓派用舵机（PWM，GPIO18）转动摄像头，让人脸保持在画面中间](docs/architecture.png)
 
-1. **树莓派**只负责拍照、上传。树莓派 4 跑 MediaPipe Holistic 只有 3–4 fps，而低于约 6 fps 准确率会明显下降，所以关键点提取放在云上。
+1. **树莓派**只负责拍照、上传。树莓派 4 跑 MediaPipe Holistic 只有 3–4 fps，而低于约 6 fps 准确率会明显下降，所以关键点提取放在云上。加 `--follow-pan` 时，树莓派还会找人脸（OpenCV YuNet），用舵机转动摄像头，让比手语的人保持在画面中间。
 2. **服务器**：
    - 提取关键点；
    - 手放下就切出一个手势，它会自己学习"手放下"的位置：站着、坐着、手放在桌上都能切；
@@ -213,7 +213,7 @@ python test_server.py && python test_home.py && python test_translate.py
 | 文件夹 | 运行在 | 作用 |
 |---|---|---|
 | [`gcp assets/`](gcp%20assets/README.md) | GCP 虚拟机（Ubuntu，不需要 GPU） | Flask 服务器：关键点、切分、单词模型、句子解码、ESP32 命令队列。接口见 [API.md](gcp%20assets/API.md) |
-| [`Raspberry Pi/`](Raspberry%20Pi/README.md) | 树莓派（Windows、macOS 也能跑） | 摄像头上传；加 `--speak` 用 USB 音箱读出句子（Piper TTS） |
+| [`Raspberry Pi/`](Raspberry%20Pi/README.md) | 树莓派（Windows、macOS 也能跑） | 摄像头上传；加 `--speak` 用 USB 音箱读出句子（Piper TTS）；加 `--follow-pan` 用 GPIO18 上的舵机让人保持在画面中间 |
 | [`esp 32/`](esp%2032/README.md) | Adafruit ESP32 Feather V2，MicroPython | GPIO25 上的灯（PWM，4 档），STEMMA QT 接口的 128×64 OLED |
 | [`mac gui/`](mac%20gui/README.md) | macOS（PySide6） | 监视器：实时画面、句子条和重置、PopSign 测试、教学模式、中英文切换 |
 | [`mac demo/`](mac%20demo/README.md) | macOS | 早期的单机演示：用 Mac 摄像头做字母拼写和单词识别 |
@@ -223,7 +223,7 @@ python test_server.py && python test_home.py && python test_translate.py
 服务器部署在 `http://34.74.231.112:5000`，systemd 服务名是 `asl-word`。虚拟机重启后外部 IP 会变，到时候要改下面的命令和 `esp 32/config.py`。命令和上面 English 部分的一样：
 
 - **服务器**（新虚拟机）：`cd ~/asl-server && bash setup_vm.sh --service`，详见 [gcp assets/README.md](gcp%20assets/README.md)。
-- **树莓派**：`python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device`。
+- **树莓派**：`python pi_uploader.py --no-preview --speak --audio-device plughw:CARD=Device --follow-pan`。舵机需要 `pigpiod` 和 YuNet 模型，见 [Raspberry Pi/README.md](Raspberry%20Pi/README.md)。
 - **ESP32**：在 `config.py` 里填 Wi-Fi，然后运行 `./flash.sh --monitor`。必须是 2.4 GHz 的 WPA2 网络，eduroam 连不上。
 - **Mac**：双击 **`mac gui/ASL 监视器.app`**。
 - **没有摄像头时**：在 `gcp assets/` 里运行 `simulate_pi.py` 回放录好的一句话，或者用 `curl` 往 `/home/words` 发单词。
