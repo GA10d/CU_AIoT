@@ -20,7 +20,7 @@ Sign a sentence in American Sign Language to a Raspberry Pi camera. A cloud serv
 
 ### How it works
 
-![Architecture: Raspberry Pi → GCP server (MediaPipe → segmentation → word model → sentence decoder) → ESP32 / Pi speaker / Mac monitor](docs/architecture.png)
+![Architecture: video from the Raspberry Pi → GCP server (MediaPipe → segmentation → word model → sentence decoder) → command to the ESP32, sentence back to the Pi](docs/architecture.png)
 
 1. **Pi**: takes pictures and uploads them; nothing heavy runs on it. A Pi 4 runs MediaPipe Holistic at only 3–4 fps, and accuracy drops sharply below about 6 fps, so keypoint extraction runs in the cloud.
 2. **Server**:
@@ -151,7 +151,7 @@ python test_server.py && python test_home.py && python test_translate.py
 
 ### 工作原理
 
-![架构：树莓派 → GCP 服务器（MediaPipe → 切分 → 单词模型 → 句子解码）→ ESP32 / 树莓派音箱 / Mac 监视器](docs/architecture.png)
+![架构：树莓派的视频 → GCP 服务器（MediaPipe → 切分 → 单词模型 → 句子解码）→ 命令发给 ESP32，句子发回树莓派](docs/architecture.png)
 
 1. **树莓派**只负责拍照、上传。树莓派 4 跑 MediaPipe Holistic 只有 3–4 fps，而低于约 6 fps 准确率会明显下降，所以关键点提取放在云上。
 2. **服务器**：
