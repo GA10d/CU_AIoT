@@ -214,6 +214,8 @@ def main():
     ap.add_argument("--no-preview", action="store_true", help="no window (headless Pi)")
     ap.add_argument("--follow-pan", action="store_true", help="track one face horizontally using BCM18 on the Pi")
     ap.add_argument("--reverse-pan", action="store_true", help="reverse the pan direction for this mount")
+    ap.add_argument("--pan-step", type=int, choices=range(1, 7), default=2,
+                    help="degrees per tracking adjustment (default: 2)")
     ap.add_argument("--save", help="local mode: also save all keypoints + timestamps to this .npz")
     args = ap.parse_args()
     if args.reverse_pan and not args.follow_pan:
@@ -255,7 +257,7 @@ def main():
     try:
         if args.follow_pan:
             from pan_tracker import PanTracker
-            tracker = PanTracker(reverse=args.reverse_pan)
+            tracker = PanTracker(reverse=args.reverse_pan, step_deg=args.pan_step)
         while True:
             ok, bgr, t = source.read()
             if not ok:

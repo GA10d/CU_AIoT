@@ -16,7 +16,7 @@ def face_detector():
 
 
 class PanTracker:
-    def __init__(self, reverse=False):
+    def __init__(self, reverse=False, step_deg=2):
         import pigpio
 
         self.detector = face_detector()
@@ -25,6 +25,7 @@ class PanTracker:
             raise RuntimeError("Cannot reach pigpiod on [::1]:8888")
         self.angle = 90
         self.sign = -1 if reverse else 1
+        self.step_deg = step_deg
         self.last_check = float("-inf")
         self.direction = 0
         self.status = "waiting for first frame"
@@ -67,7 +68,7 @@ class PanTracker:
         elif direction != previous:
             self.status = f"{info} confirming"
         else:
-            target = max(65, min(115, self.angle + 2 * direction * self.sign))
+            target = max(65, min(115, self.angle + self.step_deg * direction * self.sign))
             if target == self.angle:
                 self.status = f"{info} limit"
             else:
