@@ -21,12 +21,19 @@ keypoints the server extracted, followed by the server's answer.
 Teaching mode ("教学"): pick an example sentence built from the vocabulary; each word is
 demonstrated by a PopSign clip with the server's skeleton, looping, with the current word
 highlighted in the sentence. Live results from the Pi are checked against that word.
+
+Live mode also shows the sentence the server is building from the signs (words so far and
+their English, or the last finished sentence) with a "Reset sentence" button (Cmd+R) for
+when a sign went wrong: the server drops the words so far and the next sign starts afresh.
+
+The language selector at the top right switches the UI between Chinese and English.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import threading
 import urllib.parse
 import math
 import sys
@@ -47,7 +54,10 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 import popsign
 import teach_cache
 import skeleton as S
-from teach_sentences import ACTIONS, QUERIES, SENTENCES, action_icon, action_text, gloss, tag_tooltip
+from i18n import LANGS, hint, label, on_change, set_lang, tr
+import i18n
+from teach_sentences import (ACTIONS, QUERIES, SENTENCES, action_icon, action_text, category, gloss,
+                             meaning, tag_tooltip)
 
 DEFAULT_SERVER = "http://localhost:5000"
 POLL_INTERVAL = 0.1        # s between polls of the monitor feed
@@ -71,12 +81,16 @@ C_DIM = QColor(140, 140, 150)
 C_REST = QColor(120, 150, 210)    # segmenter: hands down
 C_SIGN = QColor(90, 205, 120)     # signing
 C_END = QColor(240, 180, 60)      # hands just lowered, about to end the sign
-SEG_STYLE = {0: ("手已放下 · 等待下一个手势", C_REST), 1: ("比划中", C_SIGN),
-             2: ("手放下了 · 确认中…", C_END)}
+SEG_STYLE = {0: (("手已放下 · 等待下一个手势", "Hands down · waiting for the next sign"), C_REST),
+             1: (("比划中", "Signing"), C_SIGN),
+             2: (("手放下了 · 确认中…", "Hands lowered · confirming…"), C_END)}
 DEFAULT_ENTER = 0.35              # server defaults; higher means it learned a raised rest
-STREAM_REASONS = {"reset": "设备开始或重连", "idle": "超过 5 秒没收到数据", "clock": "设备时间倒退",
-                  "first": "第一次收到这台设备"}
-DROP_REASONS = {"too_short": "动作太短，忽略", "moved_to_rest": "只是把手放到休息位置，忽略"}
+STREAM_REASONS = {"reset": ("设备开始或重连", "device started or reconnected"),
+                  "idle": ("超过 5 秒没收到数据", "no data for over 5 s"),
+                  "clock": ("设备时间倒退", "device clock went backwards"),
+                  "first": ("第一次收到这台设备", "first data from this device")}
+DROP_REASONS = {"too_short": ("动作太短，忽略", "Too short, ignored"),
+                "moved_to_rest": ("只是把手放到休息位置，忽略", "Just moving the hands to rest, ignored")}
 NO_SEG = (-1, float("nan"), float("nan"), float("nan"))
 TEST_DEVICE = "mac-test"          # device name the test mode streams as
 TEST_JPEG_WIDTH = 640             # same as the Raspberry Pi uploader's default
@@ -88,6 +102,7 @@ TEACH_TRIES = 2                   # signers tried per word for a clip the server
 TEACH_CACHE = 24                  # words kept in memory (~5 MB each)
 TEACH_HOLD = 0.8                  # s pause on the last frame before the clip loops
 HIDDEN_DEVICES = (TEST_DEVICE, TEACH_DEVICE)
+HOME_POLL = 0.5                   # s between polls of /home/state (the sentence in progress)
 
 
 # --------------------------------------------------------------------------------------
@@ -98,6 +113,7 @@ class FeedWorker(QThread):
     frames = Signal(object, object, object, object)   # clip, ts, landmarks (N, 543, 3), seg (N, 4)
     results = Signal(list, bool)                 # results, is_initial_history
     partial = Signal(dict)                       # device -> partial guess
+    home = Signal(dict)                          # /home/state: sentence in progress, last ones
     status = Signal(bool, str)                   # connected, message
 
     def __init__(self, server: str):
@@ -116,8 +132,15 @@ class FeedWorker(QThread):
         seq, rid = -1, -1
         connected = False
         n_frames, t_count, rtt = 0, time.time(), 0.0
+        t_home = 0.0
         while not self._stop:
             t0 = time.time()
+            if t0 - t_home >= HOME_POLL:
+                t_home = t0
+                try:
+                    self.home.emit(json.loads(self._get("/home/state", timeout=3)))
+                except (urllib.error.URLError, OSError, ValueError):
+                    pass                     # an older server without /home: no sentence bar
             try:
                 res = json.loads(self._get(f"/monitor/results?after={rid}"))
                 rtt = 0.8 * rtt + 0.2 * (time.time() - t0) if connected else time.time() - t0
@@ -143,7 +166,7 @@ class FeedWorker(QThread):
                 connected = True
             except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
                 connected = False
-                self.status.emit(False, f"连接失败：{getattr(e, 'reason', e)}")
+                self.status.emit(False, tr("连接失败：", "Connection failed: ") + f"{getattr(e, 'reason', e)}")
                 for _ in range(10):
                     if self._stop:
                         return
@@ -153,7 +176,8 @@ class FeedWorker(QThread):
             if time.time() - t_count >= 1.0:
                 fps = n_frames / (time.time() - t_count)
                 n_frames, t_count = 0, time.time()
-                self.status.emit(True, f"已连接 · 收到 {fps:4.1f} 帧/秒 · 往返 {rtt * 1000:.0f} ms")
+                self.status.emit(True, tr(f"已连接 · 收到 {fps:4.1f} 帧/秒 · 往返 {rtt * 1000:.0f} ms",
+                                          f"Connected · {fps:4.1f} frames/s · round trip {rtt * 1000:.0f} ms"))
             time.sleep(max(0.0, POLL_INTERVAL - (time.time() - t0)))
 
 
@@ -207,11 +231,12 @@ class TestWorker(QThread):
         memory and are decoded while playing)."""
         import cv2   # only the test and teaching modes need OpenCV
         clips = popsign.index(self.word, self.split, progress=lambda i, n: self.progress.emit(
-            f"读取 PopSign 目录 {i}/{n}…"))
+            tr(f"读取 PopSign 目录 {i}/{n}…", f"Reading the PopSign index {i}/{n}…")))
         if not clips:
             raise OSError(f"PopSign has no {self.split} clips for {self.word!r}")
         clip = popsign.pick(clips, self.avoid)
-        self.progress.emit(f"下载一段视频（{clip['size'] / 1e6:.1f} MB）…")
+        self.progress.emit(tr(f"下载一段视频（{clip['size'] / 1e6:.1f} MB）…",
+                              f"Downloading a clip ({clip['size'] / 1e6:.1f} MB)…"))
         path = popsign.fetch(self.word, clip, self.split)
 
         cap = cv2.VideoCapture(str(path))
@@ -253,7 +278,8 @@ class TestWorker(QThread):
         clip_id = None
         t_up = time.time()
         for i in range(0, len(jpegs), 30):
-            self.progress.emit(f"上传到云端 {min(i + 30, len(jpegs))}/{len(jpegs)} 帧…")
+            self.progress.emit(tr(f"上传到云端 {min(i + 30, len(jpegs))}/{len(jpegs)} 帧…",
+                                  f"Uploading to the cloud {min(i + 30, len(jpegs))}/{len(jpegs)} frames…"))
             batch = jpegs[i:i + 30]
             buf = io.BytesIO()
             np.savez(buf, jpeg=np.frombuffer(b"".join(batch), np.uint8),
@@ -264,7 +290,7 @@ class TestWorker(QThread):
             if clip_id is None:
                 clip_id = int(res["clip"])
                 self.clip_started.emit(clip_id)
-        self.progress.emit("云端提取关键点、切分、识别…")
+        self.progress.emit(tr("云端提取关键点、切分、识别…", "Cloud: extracting keypoints, splitting, recognising…"))
         end = self._json(f"/stream/end?{q}", b"", timeout=120)
         stream_results = end.get("results", [])
         t_cloud = time.time() - t_up
@@ -332,7 +358,8 @@ class TeachWorker(TestWorker):
                 return info
             tried.append(info)
             self.avoid = info["signer"]
-            self.progress.emit("服务器没认对这一段，换一个人的示范…")
+            self.progress.emit(tr("服务器没认对这一段，换一个人的示范…",
+                                  "The server got this clip wrong, trying another signer…"))
         return tried[0]
 
     def _store(self, info: dict):
@@ -348,6 +375,10 @@ class TeachWorker(TestWorker):
                 "signer": popsign.signer_of(video["clip"]["name"]), "frames": frames,
                 "aspect": video["aspect"], "stream": [], "whole": {}, "correct": None,
                 "offline": reason}
+
+
+PRACTICE_HINT = ("对着树莓派的摄像头比这个词，识别结果会显示在这里。",
+                 "Sign this word to the Raspberry Pi's camera; the result appears here.")
 
 
 def teach_correct(info: dict) -> bool:
@@ -366,12 +397,14 @@ class TestPage(QWidget):
         super().__init__()
         # left: clip + skeleton
         self.view = SkeletonView()
-        self.view.placeholder = "在右边选一个词，双击播放"
+        on_change(lambda: setattr(self.view, "placeholder", tr("在右边选一个词，双击播放",
+                                                                "Pick a word on the right, double-click to play")))
         self.view.aspect = 9 / 16
-        self.status = QLabel("双击单词，或者选中后点「播放」。")
+        self.status = hint(QLabel(), "双击单词，或者选中后点「播放」。",
+                           "Double-click a word, or select it and press \u201cPlay\u201d.")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("font-size: 15px; padding: 4px;")
-        self.replay_btn = QPushButton("重播这一段")
+        self.replay_btn = label(QPushButton(), "重播这一段", "Replay this clip")
         self.replay_btn.setEnabled(False)
         self.replay_btn.clicked.connect(self.replay)
         srow = QHBoxLayout()
@@ -383,30 +416,34 @@ class TestPage(QWidget):
 
         # right: vocabulary + controls
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索单词…")
+        label(self.search, "搜索单词…", "Search words…", "setPlaceholderText")
         self.search.textChanged.connect(self._filter)
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(lambda _: self._play())
         self.count = QLabel("")
         self.count.setStyleSheet("color: #888;")
         self.split = QComboBox()
-        self.split.addItem("test（测试集）", "test")
-        self.split.addItem("val（验证集）", "val")
-        self.split.addItem("train（训练集，模型多半见过）", "train")
-        self.split.setToolTip("test / val 是测试集、验证集；train 很可能是模型训练用过的视频，准确率会偏高")
-        self.go = QPushButton("播放随机一段")
+        splits = ((("test（测试集）", "test (test set)"), "test"), (("val（验证集）", "val (validation set)"), "val"),
+                  (("train（训练集，模型多半见过）", "train (the model has probably seen it)"), "train"))
+        for _, v in splits:
+            self.split.addItem("", v)
+        on_change(lambda: [self.split.setItemText(i, tr(*names)) for i, (names, _) in enumerate(splits)])
+        label(self.split, "test / val 是测试集、验证集；train 很可能是模型训练用过的视频，准确率会偏高",
+              "test / val: held-out clips; train: clips the model was probably trained on, so accuracy "
+              "looks higher", "setToolTip")
+        self.go = label(QPushButton(), "播放随机一段", "Play a random clip")
         self.go.clicked.connect(self._play)
-        self.rand = QPushButton("随机一个词")
+        self.rand = label(QPushButton(), "随机一个词", "Random word")
         self.rand.clicked.connect(self._random)
         brow = QVBoxLayout()
         brow.addWidget(self.go)
         brow.addWidget(self.rand)
         vocab = QVBoxLayout()
-        vocab.addWidget(QLabel("词表（模型认识的 250 个词）"))
+        vocab.addWidget(label(QLabel(), "词表（模型认识的 250 个词）", "Vocabulary (the model's 250 words)"))
         vocab.addWidget(self.search)
         vocab.addWidget(self.list, 1)
         vocab.addWidget(self.count)
-        vocab.addWidget(QLabel("数据集划分"))
+        vocab.addWidget(label(QLabel(), "数据集划分", "Dataset split"))
         vocab.addWidget(self.split)
         vocab.addLayout(brow)
 
@@ -425,19 +462,20 @@ class TestPage(QWidget):
         self.score = QLabel("")
         self.score.setStyleSheet("color: #bbb;")
         self.log = QListWidget()
-        credit = QLabel("视频：<a style='color:#7aa7ff' href='https://signdata.cc.gatech.edu/view/datasets/"
-                        "popsign_v1_0/'>PopSign ASL v1.0</a>（Georgia Tech，CC BY 4.0）")
+        link = ("<a style='color:#7aa7ff' href='https://signdata.cc.gatech.edu/view/datasets/"
+                "popsign_v1_0/'>PopSign ASL v1.0</a>")
+        credit = label(QLabel(), f"视频：{link}（Georgia Tech，CC BY 4.0）", f"Videos: {link} (Georgia Tech, CC BY 4.0)")
         credit.setOpenExternalLinks(True)
         credit.setStyleSheet("color: #888; font-size: 11px;")
         res = QVBoxLayout()
-        res.addWidget(QLabel("识别结果"))
+        res.addWidget(label(QLabel(), "识别结果", "Result"))
         res.addWidget(self.answer)
         res.addWidget(self.word)
         res.addWidget(self.detail)
         res.addWidget(self.bars)
         res.addWidget(self.info)
         res.addWidget(self.score)
-        res.addWidget(QLabel("测试记录"))
+        res.addWidget(label(QLabel(), "测试记录", "Test log"))
         res.addWidget(self.log, 1)
         res.addWidget(credit)
 
@@ -462,6 +500,12 @@ class TestPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(split)
         self.n = self.ok_stream = self.ok_whole = 0
+        self.shown = None
+        on_change(self._show_count)
+
+    def _show_count(self):
+        if self.shown is not None:
+            self.count.setText(tr(f"共 {self.shown} 个词", f"{self.shown} words"))
 
     def set_words(self, words: list[dict]):
         self.list.clear()
@@ -471,7 +515,8 @@ class TestPage(QWidget):
             self.list.addItem(item)
         if self.list.count():
             self.list.setCurrentRow(0)
-        self.count.setText(f"共 {self.list.count()} 个词")
+        self.shown = self.list.count()
+        self._show_count()
 
     def _filter(self, text: str):
         text = text.strip().lower()
@@ -481,7 +526,8 @@ class TestPage(QWidget):
             hide = bool(text) and text not in item.text().lower()
             item.setHidden(hide)
             shown += not hide
-        self.count.setText(f"共 {shown} 个词")
+        self.shown = shown
+        self._show_count()
 
     def _random(self):
         visible = [i for i in range(self.list.count()) if not self.list.item(i).isHidden()]
@@ -504,13 +550,13 @@ class TestPage(QWidget):
             self.status.setText(text)
 
     def show_playing(self, info: dict):
-        self.answer.setText(f"正确答案：<b>{info['word']}</b>")
+        self.answer.setText(tr("正确答案：", "Correct answer: ") + f"<b>{info['word']}</b>")
         self.answer.setTextFormat(Qt.RichText)
         self.word.setText("…")
         self.word.setStyleSheet("font-size: 40px; font-weight: bold; color: #888;")
         self.detail.setText("")
         self.bars.set_items([])
-        self.info.setText(f"签名者 {info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}")
+        self.info.setText(tr("签名者 ", "Signer ") + f"{info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}")
         self.view.caption = ""
 
     def show_result(self, tp: dict, record: bool):
@@ -525,17 +571,22 @@ class TestPage(QWidget):
         def mark(good):
             return "<span style='color:#5c5'>✓</span>" if good else "<span style='color:#e66'>✗</span>"
 
+        none = tr("（没有结果）", "(no result)")
+
         def desc(r):
-            return f"{r['label']} {r['prob']:.0%}" if r else "（没有结果）"
-        label = main["label"] if main else "（没有结果）"
+            return f"{r['label']} {r['prob']:.0%}" if r else none
+        label = main["label"] if main else none
         self.word.setText(label + (" ✓" if ok else " ✗"))
         self.word.setStyleSheet(f"font-size: 40px; font-weight: bold; color: {'#5c5' if ok else '#e66'};")
         self.detail.setText(
-            f"{mark(s_ok)} 流式（和树莓派一样，服务器切分）：{'、'.join(desc(r) for r in signs) or '没切出手势'}<br>"
-            f"{mark(w_ok)} 整段识别（不切分）：{desc(whole)}")
+            f"{mark(s_ok)} " + tr("流式（和树莓派一样，服务器切分）：", "Streamed (like the Pi, split by the server): ")
+            + (tr("、", ", ").join(desc(r) for r in signs) or tr("没切出手势", "no sign found")) + "<br>"
+            f"{mark(w_ok)} " + tr("整段识别（不切分）：", "Whole clip (not split): ") + desc(whole))
         self.bars.set_items([(t["label"], t["prob"]) for t in (main or {}).get("top", [])])
-        self.info.setText(f"签名者 {tp['signer']} · {tp['split']} · {tp['n_sent']} 帧，每帧 {tp['kb_per_frame']:.0f} KB"
-                          f" · 云端用时 {tp['cloud_s']:.1f} s\n{tp['clip']['name'].split('/')[-1]}")
+        self.info.setText(tr(f"签名者 {tp['signer']} · {tp['split']} · {tp['n_sent']} 帧，每帧 {tp['kb_per_frame']:.0f} KB"
+                             f" · 云端用时 {tp['cloud_s']:.1f} s",
+                             f"Signer {tp['signer']} · {tp['split']} · {tp['n_sent']} frames, {tp['kb_per_frame']:.0f} KB each"
+                             f" · cloud time {tp['cloud_s']:.1f} s") + f"\n{tp['clip']['name'].split('/')[-1]}")
         self.view.caption, self.view.caption_dim = label, not ok
         self.view.update()
         self.replay_btn.setProperty("ready", True)
@@ -543,11 +594,14 @@ class TestPage(QWidget):
             self.n += 1
             self.ok_stream += s_ok
             self.ok_whole += w_ok
-            self.score.setText(f"已测 {self.n} 段 · 流式对 {self.ok_stream} 段（{self.ok_stream / self.n:.0%}）"
-                               f" · 整段对 {self.ok_whole} 段（{self.ok_whole / self.n:.0%}）")
-            item = QListWidgetItem(f"{time.strftime('%H:%M:%S')}  {want:<12} 流式 "
-                                   f"{best['label'] if best else '—'} {'✓' if s_ok else '✗'} · 整段 "
-                                   f"{whole['label'] if whole else '—'} {'✓' if w_ok else '✗'} · 签名者 {tp['signer']}")
+            self.score.setText(tr(f"已测 {self.n} 段 · 流式对 {self.ok_stream} 段（{self.ok_stream / self.n:.0%}）"
+                                  f" · 整段对 {self.ok_whole} 段（{self.ok_whole / self.n:.0%}）",
+                                  f"{self.n} clips tested · streamed right {self.ok_stream} ({self.ok_stream / self.n:.0%})"
+                                  f" · whole clip right {self.ok_whole} ({self.ok_whole / self.n:.0%})"))
+            item = QListWidgetItem(f"{time.strftime('%H:%M:%S')}  {want:<12} {tr('流式', 'stream')} "
+                                   f"{best['label'] if best else '—'} {'✓' if s_ok else '✗'} · {tr('整段', 'whole')} "
+                                   f"{whole['label'] if whole else '—'} {'✓' if w_ok else '✗'} · "
+                                   f"{tr('签名者', 'signer')} {tp['signer']}")
             item.setForeground(QColor(120, 200, 140) if s_ok else QColor(230, 120, 120))
             self.log.insertItem(0, item)
 
@@ -563,7 +617,6 @@ class TeachPage(QWidget):
         super().__init__()
         # left: demonstration + sentence strip + controls
         self.view = SkeletonView()
-        self.view.placeholder = "在右边选一个句子"
         self.view.aspect = 9 / 16
         self.view.show_seg = False
         self.strip = QLabel("")
@@ -576,26 +629,29 @@ class TeachPage(QWidget):
         self.meaning.setTextFormat(Qt.RichText)
         self.meaning.setAlignment(Qt.AlignCenter)
         self.meaning.setStyleSheet("font-size: 17px; color: #aaa;")
-        self.prev_btn = QPushButton("◀ 上一个词")
-        self.next_btn = QPushButton("下一个词 ▶")
-        self.replay_btn = QPushButton("从头播放")
+        self.prev_btn = label(QPushButton(), "◀ 上一个词", "◀ Previous word")
+        self.next_btn = label(QPushButton(), "下一个词 ▶", "Next word ▶")
+        self.replay_btn = label(QPushButton(), "从头播放", "Restart")
         self.prev_btn.clicked.connect(self.go_prev)
         self.next_btn.clicked.connect(self.go_next)
         self.replay_btn.clicked.connect(self.replay)
         for b in (self.prev_btn, self.next_btn):
             b.setStyleSheet("QPushButton { padding: 6px 18px; font-size: 15px; }")
         self.speed = QComboBox()
-        for label, v in (("1x 原速", 1.0), ("0.75x", 0.75), ("0.5x 慢放", 0.5)):
-            self.speed.addItem(label, v)
-        self.speed.setToolTip("播放速度")
+        speeds = ((("1x 原速", "1x normal"), 1.0), (("0.75x", "0.75x"), 0.75), (("0.5x 慢放", "0.5x slow"), 0.5))
+        for _, v in speeds:
+            self.speed.addItem("", v)
+        on_change(lambda: [self.speed.setItemText(i, tr(*names)) for i, (names, _) in enumerate(speeds)])
+        label(self.speed, "播放速度", "Playback speed", "setToolTip")
         crow = QHBoxLayout()
         crow.addWidget(self.prev_btn)
         crow.addWidget(self.next_btn)
         crow.addStretch(1)
         crow.addWidget(self.replay_btn)
-        crow.addWidget(QLabel("速度"))
+        crow.addWidget(label(QLabel(), "速度", "Speed"))
         crow.addWidget(self.speed)
-        self.status = QLabel("选一个句子开始。用 ← / → 键也可以切换单词。")
+        self.status = hint(QLabel(), "选一个句子开始。用 ← / → 键也可以切换单词。",
+                           "Pick a sentence to start. The ← / → keys also move between words.")
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color: #999; padding: 2px 4px;")
         left = QVBoxLayout()
@@ -614,28 +670,33 @@ class TeachPage(QWidget):
         self.check = QLabel("")
         self.check.setWordWrap(True)
         self.check.setTextFormat(Qt.RichText)
-        self.practice = QLabel("对着树莓派的摄像头比这个词，识别结果会显示在这里。")
+        self.practice = hint(QLabel(), PRACTICE_HINT[0], PRACTICE_HINT[1])
         self.practice.setWordWrap(True)
         self.practice.setTextFormat(Qt.RichText)
         self.practice.setStyleSheet("font-size: 15px; padding: 6px; background: #1d2026;")
         self.info = QLabel("")
         self.info.setWordWrap(True)
         self.info.setStyleSheet("color: #888; font-size: 11px;")
-        credit = QLabel("示范视频：<a style='color:#7aa7ff' href='https://signdata.cc.gatech.edu/view/datasets/"
-                        "popsign_v1_0/'>PopSign ASL v1.0</a>（Georgia Tech，CC BY 4.0）")
+        link = ("<a style='color:#7aa7ff' href='https://signdata.cc.gatech.edu/view/datasets/"
+                "popsign_v1_0/'>PopSign ASL v1.0</a>")
+        credit = label(QLabel(), f"示范视频：{link}（Georgia Tech，CC BY 4.0）",
+                       f"Demonstrations: {link} (Georgia Tech, CC BY 4.0)")
         credit.setOpenExternalLinks(True)
         credit.setStyleSheet("color: #888; font-size: 11px;")
         right = QVBoxLayout()
-        right.addWidget(QLabel("例句（ASL 语序：时间放前面，疑问词放最后）"))
-        legend = QLabel("灯的动作：" + "　".join(f"{icon} {name}" for icon, name in ACTIONS.values())
-                        + "\n询问：　　" + "　".join(f"{icon} {name}" for icon, name in QUERIES.values()))
+        right.addWidget(label(QLabel(), "例句（ASL 语序：时间放前面，疑问词放最后）",
+                              "Example sentences (ASL order: time first, question word last)"))
+        legend = QLabel()
+        on_change(lambda: legend.setText(
+            tr("灯的动作：", "Light:    ") + "　".join(f"{a[0]} {tr(a[1], a[2])}" for a in ACTIONS.values())
+            + tr("\n询问：　　", "\nAsks:     ") + "　".join(f"{q[0]} {tr(q[1], q[2])}" for q in QUERIES.values())))
         legend.setStyleSheet("color: #aaa;")
         right.addWidget(legend)
         right.addWidget(self.list, 3)
-        right.addWidget(QLabel("当前单词"))
+        right.addWidget(label(QLabel(), "当前单词", "Current word"))
         right.addWidget(self.word)
         right.addWidget(self.check)
-        right.addWidget(QLabel("你的练习"))
+        right.addWidget(label(QLabel(), "你的练习", "Your practice"))
         right.addWidget(self.practice)
         right.addWidget(self.info)
         right.addStretch(1)
@@ -653,24 +714,41 @@ class TeachPage(QWidget):
         lay.addWidget(split)
 
         self.si, self.wi = -1, 0
+        self.ready: set[str] = set()
+        self.check_info = None
         self.rows: dict[int, int] = {}      # sentence index -> list row
+        on_change(self._retranslate)
+
+    def _retranslate(self):
+        """(Re)build the sentence list in the current language; redraw the current sentence."""
+        self.view.placeholder = tr("在右边选一个句子", "Pick a sentence on the right") if self.si < 0 \
+            else self.view.placeholder
+        self.list.blockSignals(True)
+        self.list.clear()
+        self.rows.clear()
         cat = None
         for i, (c, words, zh, action) in enumerate(SENTENCES):
             if c != cat:
                 cat = c
-                head = QListWidgetItem(c)
+                head = QListWidgetItem(category(c))
                 head.setFlags(Qt.NoItemFlags)
                 head.setForeground(QColor(120, 160, 230))
                 f = font(12, bold=True)
                 head.setFont(f)
                 self.list.addItem(head)
             icon = action_icon(action) or "　 "        # keep the gloss columns aligned
-            item = QListWidgetItem(f" {icon} {' '.join(gloss(w) for w in words)}    {zh}")
+            item = QListWidgetItem(f" {icon} {' '.join(gloss(w) for w in words)}    {meaning(words, zh)}")
             if action:
                 item.setToolTip(tag_tooltip(action))
             item.setData(Qt.UserRole, i)
             self.rows[i] = self.list.count()
             self.list.addItem(item)
+        if self.si >= 0:
+            self.list.setCurrentRow(self.rows[self.si])
+        self.list.blockSignals(False)
+        if self.si >= 0:
+            self.show_sentence(self.si, self.wi, self.ready)
+            self.show_check(self.check_info)
 
     def _picked(self, item, _prev=None):
         if item is not None and item.data(Qt.UserRole) is not None:
@@ -696,8 +774,9 @@ class TeachPage(QWidget):
 
     def show_sentence(self, si: int, wi: int, ready: set[str]):
         """Highlight word wi of sentence si; words not loaded yet are dimmed."""
-        self.si, self.wi = si, wi
+        self.si, self.wi, self.ready = si, wi, ready
         _, words, zh, action = SENTENCES[si]
+        zh = meaning(words, zh)
         row = self.rows[si]
         if self.list.currentRow() != row:
             self.list.blockSignals(True)
@@ -726,22 +805,26 @@ class TeachPage(QWidget):
         self.view.caption, self.view.caption_dim = gloss(words[wi]), False
 
     def show_check(self, info: dict | None):
+        self.check_info = info
         if info is None:
             self.check.setText("")
             self.info.setText("")
             return
         if info.get("offline"):
-            self.check.setText("<span style='color:#e6a23c'>服务器连不上：只播放视频，没有骨骼。</span>")
+            self.check.setText("<span style='color:#e6a23c'>" + tr("服务器连不上：只播放视频，没有骨骼。",
+                               "Server unreachable: video only, no skeleton.") + "</span>")
         else:
             got = [r for r in info["stream"] if r.get("word")] or ([info["whole"]] if info["whole"].get("word") else [])
             best = max(got, key=lambda r: r.get("prob", 0)) if got else None
             ok = info.get("correct")
-            text = f"{best['label']} {best['prob']:.0%}" if best else "没有结果"
-            self.check.setText(f"服务器识别这段示范：<b style='color:{'#5c5' if ok else '#e66'}'>"
-                               f"{text} {'✓' if ok else '✗'}</b>"
-                               + ("" if ok else "<br><span style='color:#999'>换了几个人都没认对，仅供参考</span>"))
-        self.info.setText(f"示范者 {info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}"
-                          + (" · 本地缓存" if info.get("local") else ""))
+            text = f"{best['label']} {best['prob']:.0%}" if best else tr("没有结果", "no result")
+            self.check.setText(tr("服务器识别这段示范：", "The server reads this demonstration as: ")
+                               + f"<b style='color:{'#5c5' if ok else '#e66'}'>{text} {'✓' if ok else '✗'}</b>"
+                               + ("" if ok else "<br><span style='color:#999'>" + tr(
+                                   "换了几个人都没认对，仅供参考", "Wrong for every signer tried; for reference only")
+                                  + "</span>"))
+        self.info.setText(tr("示范者 ", "Signer ") + f"{info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}"
+                          + (tr(" · 本地缓存", " · local copy") if info.get("local") else ""))
 
 
 # --------------------------------------------------------------------------------------
@@ -796,7 +879,7 @@ class SkeletonView(QWidget):
         self.seg = NO_SEG            # (state, height, enter, exit) of the shown frame
         self.show_seg = True
         self.image: QImage | None = None   # test mode: the video frame behind the skeleton
-        self.placeholder = "等待数据…"
+        on_change(lambda: setattr(self, "placeholder", tr("等待数据…", "Waiting for data…")))
         self.flash_text, self.flash_color, self.flash_until = "", C_TEXT, 0.0
         self.setMinimumSize(480, 360)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -805,7 +888,7 @@ class SkeletonView(QWidget):
         self.image = image
         state, prev = int(seg[0]), int(self.seg[0])
         if prev in (1, 2) and state == 0:
-            self.flash("手已放下 → 识别这个手势", C_REST, 1.2)
+            self.flash(tr("手已放下 → 识别这个手势", "Hands down → recognising this sign"), C_REST, 1.2)
         self.frame, self.seg = lm, tuple(float(v) for v in seg)
         self.last_update = time.time()
         self.update()
@@ -878,7 +961,7 @@ class SkeletonView(QWidget):
         if idle:
             qp.setPen(C_DIM)
             qp.setFont(font(16))
-            qp.drawText(r, Qt.AlignCenter, self.placeholder if lm is None else "（没有新数据）")
+            qp.drawText(r, Qt.AlignCenter, self.placeholder if lm is None else tr("（没有新数据）", "(no new data)"))
 
         if self.caption:
             qp.setFont(font(34, bold=True, italic=self.caption_dim))
@@ -898,11 +981,12 @@ class SkeletonView(QWidget):
         with np.errstate(invalid="ignore"):
             sh = float(np.nanmean(pose[[11, 12], 1])) if np.isfinite(pose[[11, 12], 1]).any() else float("nan")
             hip = float(np.nanmean(pose[[23, 24], 1])) if np.isfinite(pose[[23, 24], 1]).any() else float("nan")
-        text, color = SEG_STYLE.get(int(state), ("", C_DIM))
+        names, color = SEG_STYLE.get(int(state), (("", ""), C_DIM))
+        text = tr(*names)
 
         if np.isfinite(sh) and np.isfinite(hip):
-            for thr, label, c in ((enter, "开始线：手腕高过它 = 开始比划", C_SIGN),
-                                  (exit_, "放下线：手腕低于它 = 手放下", C_END)):
+            for thr, label, c in ((enter, tr("开始线：手腕高过它 = 开始比划", "Start line: wrist above it = signing"), C_SIGN),
+                                  (exit_, tr("放下线：手腕低于它 = 手放下", "Put-down line: wrist below it = hands down"), C_END)):
                 y = r.top() + (hip - thr * (hip - sh)) * r.height()
                 if not r.top() <= y <= r.bottom():
                     continue
@@ -935,7 +1019,7 @@ class SkeletonView(QWidget):
             qp.drawLine(QPointF(bar.left() - 5, at(thr)), QPointF(bar.right() + 5, at(thr)))
         qp.setPen(C_DIM)
         qp.setFont(font(9))
-        for v, name in ((1.0, "肩"), (0.0, "臀")):
+        for v, name in ((1.0, tr("肩", "Sh")), (0.0, tr("臀", "Hip"))):
             qp.drawText(QPointF(bar.left() - 16, at(v) + 4), name)
 
         # state label, top left
@@ -953,13 +1037,14 @@ class SkeletonView(QWidget):
             qp.setFont(font(10))
             qp.setPen(C_DIM)
             qp.drawText(QPointF(pill.right() + 10, pill.center().y() + 4),
-                        "手放得比较高（坐着/桌面），切分线已自动调高")
+                        tr("手放得比较高（坐着/桌面），切分线已自动调高",
+                           "Hands rest high (sitting / desk): lines raised automatically"))
 
 
 class HandView(QWidget):
     """One hand in 3-D (MediaPipe z), drag to rotate, double-click to reset."""
 
-    def __init__(self, title: str, color: QColor):
+    def __init__(self, title: tuple[str, str], color: QColor):     # title: (Chinese, English)
         super().__init__()
         self.title, self.color = title, color
         self.pts: np.ndarray | None = None
@@ -1001,12 +1086,12 @@ class HandView(QWidget):
         qp.fillRect(self.rect(), C_BG)
         qp.setPen(self.color)
         qp.setFont(font(12, bold=True))
-        qp.drawText(QRectF(8, 4, self.width() - 16, 20), Qt.AlignLeft, self.title)
+        qp.drawText(QRectF(8, 4, self.width() - 16, 20), Qt.AlignLeft, tr(*self.title))
         fresh = self.pts is not None and time.time() - self.seen < 0.5
         if self.pts is None or not fresh:
             qp.setPen(C_DIM)
             qp.setFont(font(11))
-            qp.drawText(self.rect(), Qt.AlignCenter, "未检测到")
+            qp.drawText(self.rect(), Qt.AlignCenter, tr("未检测到", "Not detected"))
             if self.pts is None:
                 qp.end()
                 return
@@ -1047,7 +1132,7 @@ class HandView(QWidget):
         qp.setPen(C_DIM)
         qp.setFont(font(9))
         qp.drawText(QRectF(8, self.height() - 18, self.width() - 16, 16), Qt.AlignRight,
-                    "拖动旋转 · 双击复位")
+                    tr("拖动旋转 · 双击复位", "Drag to rotate · double-click to reset"))
         qp.end()
 
 
@@ -1086,45 +1171,47 @@ class TopBars(QWidget):
 # --------------------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
+    reset_done = Signal(object)          # /home/reset reply, or an error message
+
     def __init__(self, server: str | None):
         super().__init__()
-        self.setWindowTitle("ASL 服务器监视器")
+        label(self, "ASL 服务器监视器", "ASL Server Monitor", "setWindowTitle")
         self.resize(1280, 800)
         self.settings = QSettings("CU_AIoT", "asl-monitor")
         server = server or self.settings.value("server", DEFAULT_SERVER)
 
         # top bar
         self.url = QLineEdit(server)
-        self.connect_btn = QPushButton("连接")
+        self.connect_btn = label(QPushButton(), "连接", "Connect")
         self.connect_btn.clicked.connect(self.reconnect)
         self.url.returnPressed.connect(self.reconnect)
-        self.conn_label = QLabel("未连接")
+        self.conn_label = hint(QLabel(), "未连接", "Not connected")
         self.aspect = QComboBox()
         self.aspect.addItems(["4:3", "16:9", "9:16", "3:4"])
         self.aspect.currentTextChanged.connect(self._set_aspect)
-        self.mirror = QCheckBox("镜像显示")
+        self.mirror = label(QCheckBox(), "镜像显示", "Mirror")
         self.mirror.setChecked(True)
         self.mirror.toggled.connect(self._set_mirror)
-        self.face = QCheckBox("显示脸部")
+        self.face = label(QCheckBox(), "显示脸部", "Face")
         self.face.setChecked(True)
         self.face.toggled.connect(self._set_show_face)
-        self.segcheck = QCheckBox("显示切分线")
+        self.segcheck = label(QCheckBox(), "显示切分线", "Split lines")
         self.segcheck.setChecked(True)
         self.segcheck.toggled.connect(self._set_show_seg)
         top = QHBoxLayout()
-        top.addWidget(QLabel("服务器"))
+        top.addWidget(label(QLabel(), "服务器", "Server"))
         top.addWidget(self.url, 1)
         top.addWidget(self.connect_btn)
         top.addWidget(self.conn_label, 1)
-        top.addWidget(QLabel("画面比例"))   # itemAt(4): hidden in test mode
+        top.addWidget(label(QLabel(), "画面比例", "Aspect"))   # itemAt(4): hidden in test mode
         top.addWidget(self.aspect)
         top.addWidget(self.mirror)
         top.addWidget(self.face)
         top.addWidget(self.segcheck)
         top.addSpacing(12)
-        self.mode_live = QPushButton("实时监视")
-        self.mode_test = QPushButton("PopSign 测试")
-        self.mode_teach = QPushButton("教学")
+        self.mode_live = label(QPushButton(), "实时监视", "Live")
+        self.mode_test = label(QPushButton(), "PopSign 测试", "PopSign test")
+        self.mode_teach = label(QPushButton(), "教学", "Teaching")
         for btn in (self.mode_live, self.mode_test, self.mode_teach):
             btn.setCheckable(True)
             btn.setStyleSheet("QPushButton { padding: 4px 12px; } "
@@ -1138,6 +1225,13 @@ class MainWindow(QMainWindow):
         self.mode_live.setChecked(True)
         self.mode_group.idToggled.connect(lambda i, on: on and self._set_mode(i))
         self.aspect_label = top.itemAt(4).widget()
+        self.lang = QComboBox()                  # UI language (English for demos)
+        for code, name in LANGS.items():
+            self.lang.addItem(name, code)
+        self.lang.setCurrentIndex(max(0, self.lang.findData(i18n.LANG)))
+        self.lang.currentIndexChanged.connect(lambda _: self._set_lang(self.lang.currentData()))
+        top.addSpacing(12)
+        top.addWidget(self.lang)
 
         # left: body view + caption strip
         self.view = SkeletonView()
@@ -1146,13 +1240,31 @@ class MainWindow(QMainWindow):
         self.caption.setTextFormat(Qt.RichText)
         self.caption.setStyleSheet("font-size: 20px; padding: 6px; background: #1d2026; color: #eee;")
         self.caption.setMinimumHeight(48)
+        # the sentence the server is building (words so far -> English) + reset
+        self.sentence = QLabel("")
+        self.sentence.setWordWrap(True)
+        self.sentence.setTextFormat(Qt.RichText)
+        self.sentence.setStyleSheet("font-size: 18px; padding: 6px; background: #1a2430; color: #eee;")
+        self.sentence.setMinimumHeight(40)
+        self.reset_btn = label(QPushButton(), "重置句子 (⌘R)", "Reset sentence (⌘R)")
+        label(self.reset_btn, "比错了：丢掉这句已经认出的词，下一个手势重新开始一句",
+              "Signed wrong: drop the words of this sentence; the next sign starts a new one", "setToolTip")
+        self.reset_btn.setStyleSheet("QPushButton { padding: 6px 14px; font-size: 14px; }")
+        self.reset_btn.clicked.connect(self._reset_sentence)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self.mode == 0 and self._reset_sentence())
+        self.reset_done.connect(self._reset_finished)
+        srow = QHBoxLayout()
+        srow.addWidget(self.sentence, 1)
+        srow.addWidget(self.reset_btn)
+        self.home_state: dict = {}
         left = QVBoxLayout()
         left.addWidget(self.view, 1)
         left.addWidget(self.caption)
+        left.addLayout(srow)
 
         # right: hands, result, history
-        self.left_hand = HandView("左手（打手语者）", C_LEFT)
-        self.right_hand = HandView("右手（打手语者）", C_RIGHT)
+        self.left_hand = HandView(("左手（打手语者）", "Left hand (signer's)"), C_LEFT)
+        self.right_hand = HandView(("右手（打手语者）", "Right hand (signer's)"), C_RIGHT)
         hands = QHBoxLayout()
         hands.addWidget(self.left_hand)
         hands.addWidget(self.right_hand)
@@ -1162,15 +1274,15 @@ class MainWindow(QMainWindow):
         self.detail.setStyleSheet("color: #999;")
         self.bars = TopBars()
         self.history = QListWidget()
-        clear = QPushButton("清空字幕和历史")
+        clear = label(QPushButton(), "清空字幕和历史", "Clear subtitles and history")
         clear.clicked.connect(self._clear)
         right = QVBoxLayout()
         right.addLayout(hands, 3)
-        right.addWidget(QLabel("识别结果"))
+        right.addWidget(label(QLabel(), "识别结果", "Result"))
         right.addWidget(self.word)
         right.addWidget(self.detail)
         right.addWidget(self.bars)
-        right.addWidget(QLabel("历史"))
+        right.addWidget(label(QLabel(), "历史", "History"))
         right.addWidget(self.history, 2)
         right.addWidget(clear)
 
@@ -1250,11 +1362,12 @@ class MainWindow(QMainWindow):
         self.settings.setValue("server", server)
         self.queue.clear()
         self.cur_clip = -1
-        self.conn_label.setText("连接中…")
+        self.conn_label.setText(tr("连接中…", "Connecting…"))
         self.worker = FeedWorker(server)
         self.worker.frames.connect(self._on_frames)
         self.worker.results.connect(self._on_results)
         self.worker.partial.connect(self._on_partial)
+        self.worker.home.connect(self._on_home)
         self.worker.status.connect(self._on_status)
         self.worker.start()
 
@@ -1295,6 +1408,73 @@ class MainWindow(QMainWindow):
 
     def _on_partial(self, partial: dict):
         self.partial = {d: p for d, p in partial.items() if d not in HIDDEN_DEVICES}
+
+    # --- the sentence in progress ---------------------------------------------------------
+    def _on_home(self, state: dict):
+        self.home_state = state
+        self._show_sentence()
+
+    def _show_sentence(self):
+        st = self.home_state
+        if not st:
+            self.sentence.setText("")
+            return
+        pending = {d: w for d, w in (st.get("pending") or {}).items() if d not in HIDDEN_DEVICES}
+        done = [x for x in st.get("sentences", []) if x.get("device") not in HIDDEN_DEVICES]
+        esp = st.get("esp32") or []
+        dot = ("<span style='color:#5c5'>●</span>" if any(e.get("online") for e in esp)
+               else "<span style='color:#777'>●</span>")
+        tail = f"<span style='color:#888; font-size:12px'>&nbsp;&nbsp;{dot} ESP32</span>"
+        if pending:
+            dev, words = next(iter(pending.items()))
+            preview = (st.get("preview") or {}).get(dev, "")
+            self.sentence.setText(
+                f"<span style='color:#9ab'>{tr('正在比：', 'Signing: ')}</span>"
+                f"<b>{' '.join(gloss(w) for w in words)}</b>"
+                + (f" → <span style='color:#ffd479'>{preview}</span>" if preview else "") + tail)
+        elif done:
+            last = done[-1]
+            text = last.get("text")
+            gl = " ".join(gloss(w) for w in (last.get("gloss") or last.get("words") or []))
+            body = (f"<span style='color:#7fd3a0'>{text}</span>" if text
+                    else f"<span style='color:#e88'>{tr('没看懂', 'Not understood')}</span>")
+            self.sentence.setText(f"<span style='color:#9ab'>{tr('上一句：', 'Last sentence: ')}</span>{body}"
+                                  f"<span style='color:#777'>&nbsp;&nbsp;{gl}</span>" + tail)
+        else:
+            self.sentence.setText(f"<span style='color:#777'>{tr('还没有句子', 'No sentence yet')}</span>" + tail)
+
+    def _reset_sentence(self):
+        url = self.url.text().rstrip("/") + "/home/reset"
+
+        def work():
+            try:
+                req = urllib.request.Request(url, data=b"{}", method="POST",
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.reset_done.emit(json.loads(resp.read()))
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                self.reset_done.emit(f"{getattr(e, 'reason', e)}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _reset_finished(self, res):
+        if isinstance(res, str):
+            self.view.flash(tr("重置失败：", "Reset failed: ") + res, QColor(230, 110, 110), 3.0)
+            return
+        self.words.clear()                       # the subtitles start over with the sentence
+        self.caption.setText("")
+        dropped = " ".join(gloss(w) for ws in (res.get("dropped") or {}).values() for w in ws)
+        self.view.flash(tr("句子已重置，请重新比", "Sentence reset, sign again")
+                        + (f"（{dropped}）" if dropped and i18n.LANG == "zh" else f" ({dropped})" if dropped else ""),
+                        C_END, 2.5)
+        self.home_state = {**self.home_state, "pending": {}}
+        self._show_sentence()
+
+    def _set_lang(self, lang: str):
+        set_lang(lang)
+        self.settings.setValue("lang", lang)
+        self._show_sentence()
+        for v in (self.view, self.left_hand, self.right_hand, self.test_page.view, self.teach_page.view):
+            v.update()
 
     # --- playback -----------------------------------------------------------------------
     def _lag(self, clip: int, t: float, arrived: float, now: float) -> float:
@@ -1369,13 +1549,14 @@ class MainWindow(QMainWindow):
             self.view.flash(text, color, 2.5)
             self._add_history(r)
             return
-        label = r.get("label") or "（没有检测到手）"
+        label = r.get("label") or tr("（没有检测到手）", "(no hands found)")
         low = bool(r.get("low_confidence", True))
         self.word.setText(label + ("?" if low and r.get("word") else ""))
         self.word.setStyleSheet(f"font-size: 40px; font-weight: bold; color: {'#888' if low else '#eee'};")
         self.detail.setText(f"{r.get('prob', 0):.0%} · {r.get('device', '?')} · {r.get('kind', '')}"
                             f" · {r.get('start_s', 0):.1f}–{r.get('end_s', 0):.1f}s"
-                            + (" · 置信度低，可能不在词表里" if low and r.get("word") else ""))
+                            + (tr(" · 置信度低，可能不在词表里", " · low confidence, maybe not in the vocabulary")
+                               if low and r.get("word") else ""))
         self.bars.set_items([(t["label"], t["prob"]) for t in r.get("top", [])])
         self.view.caption, self.view.caption_dim = label, low
         if r.get("word"):
@@ -1388,8 +1569,9 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _event_text(r: dict) -> tuple[str, QColor]:
         if r.get("event") == "stream_start":
-            return f"新的一段：{STREAM_REASONS.get(r.get('reason'), r.get('reason', ''))}", C_REST
-        return DROP_REASONS.get(r.get("why"), "这一段不算手势，忽略"), C_DIM
+            why = r.get("reason", "")
+            return tr("新的一段：", "New stream: ") + tr(*STREAM_REASONS.get(why, (why, why))), C_REST
+        return tr(*DROP_REASONS.get(r.get("why"), ("这一段不算手势，忽略", "Not a sign, ignored"))), C_DIM
 
     def _add_history(self, r: dict):
         stamp = time.strftime("%H:%M:%S", time.localtime(r.get("server_time", time.time())))
@@ -1399,7 +1581,7 @@ class MainWindow(QMainWindow):
             item.setForeground(color if r.get("event") == "stream_start" else QColor(110, 110, 110))
             self.history.insertItem(0, item)
             return
-        label = r.get("label") or "（没有检测到手）"
+        label = r.get("label") or tr("（没有检测到手）", "(no hands found)")
         low = bool(r.get("low_confidence", True))
         item = QListWidgetItem(f"{stamp}  {r.get('device', '?'):<8} {label}  {r.get('prob', 0):.0%}")
         if low:
@@ -1434,7 +1616,9 @@ class MainWindow(QMainWindow):
             with urllib.request.urlopen(self.url.text().rstrip("/") + "/vocab", timeout=5) as r:
                 words = json.loads(r.read())["words"]
         except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
-            page.set_busy(False, f"读取词表失败（{getattr(e, 'reason', e)}）。检查服务器地址后，再切换一次模式。")
+            page.set_busy(False, tr(f"读取词表失败（{getattr(e, 'reason', e)}）。检查服务器地址后，再切换一次模式。",
+                                    f"Could not read the vocabulary ({getattr(e, 'reason', e)}). "
+                                    "Check the server address, then switch modes again."))
             return
         words.sort(key=lambda w: w["label"].lower())
         page.set_words(words)
@@ -1445,12 +1629,12 @@ class MainWindow(QMainWindow):
             return
         page = self.test_page
         self.test_play = None
-        page.set_busy(True, f"{word}：准备中…")
+        page.set_busy(True, f"{word}{tr('：准备中…', ': preparing…')}")
         w = TestWorker(self.url.text(), word, split, self.last_signer)
-        w.progress.connect(lambda m: page.set_busy(True, f"{word}：{m}"))
+        w.progress.connect(lambda m: page.set_busy(True, f"{word}{tr('：', ': ')}{m}"))
         w.clip_started.connect(self.hidden_clips.add)
         w.done.connect(self._test_ready)
-        w.failed.connect(lambda m: page.set_busy(False, f"失败：{m}"))
+        w.failed.connect(lambda m: page.set_busy(False, tr("失败：", "Failed: ") + m))
         self.test_worker = w
         w.start()
 
@@ -1458,7 +1642,8 @@ class MainWindow(QMainWindow):
         self.last_signer = info["signer"]
         self.last_test = info
         page = self.test_page
-        page.set_busy(True, f"{info['word']}：播放中（签名者 {info['signer']}，{len(info['frames'])} 帧）…")
+        page.set_busy(True, tr(f"{info['word']}：播放中（签名者 {info['signer']}，{len(info['frames'])} 帧）…",
+                               f"{info['word']}: playing (signer {info['signer']}, {len(info['frames'])} frames)…"))
         page.view.aspect = info["aspect"]
         page.show_playing(info)
         self.test_play = {**info, "start": time.time(), "i": -1, "replay": replay}
@@ -1481,7 +1666,8 @@ class MainWindow(QMainWindow):
         if el > frames[-1][0] - frames[0][0] + 0.1:
             self.test_play = None
             self.test_page.show_result(tp, record=not tp["replay"])
-            self.test_page.set_busy(False, "播放完了。可以重播，或者选下一个词。")
+            self.test_page.set_busy(False, tr("播放完了。可以重播，或者选下一个词。",
+                                              "Done. Replay it, or pick the next word."))
 
     # --- teaching mode ------------------------------------------------------------------
     def _teach_word(self) -> str | None:
@@ -1502,7 +1688,7 @@ class MainWindow(QMainWindow):
             self.teach_jobs = [w for w in dict.fromkeys(order)
                                if w not in self.teach_cache and w != self.teach_loading]
         self.teach_failed.pop(word, None)
-        self.teach_page.practice.setText("对着树莓派的摄像头比这个词，识别结果会显示在这里。")
+        self.teach_page.practice.setText(tr(*PRACTICE_HINT))
         if word in self.teach_cache:
             self.teach_cache.move_to_end(word)
             self._teach_play(self.teach_cache[word])
@@ -1510,9 +1696,10 @@ class MainWindow(QMainWindow):
             self.teach_play = None
             page.view.set_frame(None, NO_SEG, None)
             page.view.last_update = 0.0       # show the placeholder right away
-            page.view.placeholder = f"正在准备 {gloss(word)} 的示范…"
+            page.view.placeholder = tr(f"正在准备 {gloss(word)} 的示范…", f"Preparing the {gloss(word)} demonstration…")
             page.show_check(None)
-            page.status.setText(f"{gloss(word)}：排队中…" if self.teach_loading else f"{gloss(word)}：准备中…")
+            page.status.setText(gloss(word) + (tr("：排队中…", ": queued…") if self.teach_loading
+                                               else tr("：准备中…", ": preparing…")))
         self._teach_next_job()
 
     def _teach_next_job(self):
@@ -1535,7 +1722,7 @@ class MainWindow(QMainWindow):
 
     def _teach_progress(self, word: str, msg: str):
         if word == self._teach_word() and self.teach_play is None:
-            self.teach_page.status.setText(f"{gloss(word)}：{msg}")
+            self.teach_page.status.setText(f"{gloss(word)}{tr('：', ': ')}{msg}")
 
     def _teach_done(self, info: dict):
         word = info["word"]
@@ -1555,9 +1742,11 @@ class MainWindow(QMainWindow):
         self.teach_failed[word] = msg
         self.teach_loading = None
         if word == self._teach_word():
-            self.teach_page.view.placeholder = f"{gloss(word)} 的示范加载失败"
+            self.teach_page.view.placeholder = tr(f"{gloss(word)} 的示范加载失败",
+                                                  f"Could not load the {gloss(word)} demonstration")
             self.teach_page.view.update()
-            self.teach_page.status.setText(f"{gloss(word)}：加载失败（{msg}）。再点一次这个词可以重试。")
+            self.teach_page.status.setText(tr(f"{gloss(word)}：加载失败（{msg}）。再点一次这个词可以重试。",
+                                              f"{gloss(word)}: failed to load ({msg}). Click the word again to retry."))
         self._teach_next_job()
 
     def _teach_play(self, info: dict):
@@ -1567,9 +1756,11 @@ class MainWindow(QMainWindow):
         self.teach_play = {"info": info, "start": time.time(), "i": -1}
         n = len(info["frames"])
         dur = info["frames"][-1][0] - info["frames"][0][0]
-        page.status.setText(f"{gloss(info['word'])}：示范 {dur:.1f} 秒，{n} 帧，循环播放"
-                            + ("（没有骨骼：服务器连不上）" if info.get("offline") else "")
-                            + ("（本地）" if info.get("local") else ""))
+        page.status.setText(tr(f"{gloss(info['word'])}：示范 {dur:.1f} 秒，{n} 帧，循环播放",
+                               f"{gloss(info['word'])}: demonstration {dur:.1f} s, {n} frames, looping")
+                            + (tr("（没有骨骼：服务器连不上）", " (no skeleton: server unreachable)")
+                               if info.get("offline") else "")
+                            + (tr("（本地）", " (local)") if info.get("local") else ""))
 
     def _teach_restart(self):
         if self.teach_play is not None:
@@ -1605,12 +1796,13 @@ class MainWindow(QMainWindow):
             return
         ok = r["word"] == word
         color = "#5c5" if ok else "#e66"
-        verdict = "对了！" if ok else f"识别成了 {r['label']}，再试一次"
-        top = "、".join(f"{t['label']} {t['prob']:.0%}" for t in r.get("top", [])[:3])
+        verdict = tr("对了！", "Correct!") if ok else tr(f"识别成了 {r['label']}，再试一次",
+                                                        f"Recognised as {r['label']}, try again")
+        top = tr("、", ", ").join(f"{t['label']} {t['prob']:.0%}" for t in r.get("top", [])[:3])
         self.teach_page.practice.setText(
             f"<span style='color:{color}; font-size:22px; font-weight:bold'>{'✓' if ok else '✗'} {verdict}</span>"
             f"<br><span style='color:#999'>{r.get('device', '?')} · {r['label']} {r.get('prob', 0):.0%}"
-            f" · 候选：{top}</span>")
+            f" · {tr('候选：', 'candidates: ')}{top}</span>")
 
     # --- options ------------------------------------------------------------------------
     def _set_aspect(self, text: str):
@@ -1669,7 +1861,8 @@ def dark_palette() -> QPalette:
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("ASL 监视器")
+    set_lang(QSettings("CU_AIoT", "asl-monitor").value("lang", "zh"))   # before any widget
+    app.setApplicationName(tr("ASL 监视器", "ASL Monitor"))
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.png"))))   # Dock icon
     app.setStyle("Fusion")
     app.setPalette(dark_palette())

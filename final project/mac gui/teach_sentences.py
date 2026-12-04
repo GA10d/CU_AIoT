@@ -8,10 +8,13 @@ LAMP, BLACK (dark) and ON / OPEN / CLOSE / FINISH, plus indirect ones (going to 
 The query sentences ask the device for the time, a location or the weather.
 """
 
+from i18n import tr
+
 # lamp action a sentence asks for (AIoT light control): on, off, brighter, dimmer
-ACTIONS = {"on": ("💡", "开灯"), "off": ("🌑", "关灯"), "up": ("🔆", "调亮"), "down": ("🔅", "调暗")}
+ACTIONS = {"on": ("💡", "开灯", "Light on"), "off": ("🌑", "关灯", "Light off"),
+           "up": ("🔆", "调亮", "Brighter"), "down": ("🔅", "调暗", "Dimmer")}
 # what a question sentence asks the device about
-QUERIES = {"time": ("🕒", "时间"), "place": ("📍", "地点"), "weather": ("⛅", "天气")}
+QUERIES = {"time": ("🕒", "时间", "Time"), "place": ("📍", "地点", "Place"), "weather": ("⛅", "天气", "Weather")}
 TAGS = {**ACTIONS, **QUERIES}
 
 LAMP_SENTENCES = [
@@ -90,6 +93,86 @@ _GENERAL = [
 # lamp sentences first (the AIoT demo), then the questions, then general ones (no tag)
 SENTENCES = LAMP_SENTENCES + QUERY_SENTENCES + [(c, w, zh, None) for c, w, zh in _GENERAL]
 
+# English UI: category names, and what each sentence means (the server's sentence text,
+# gcp assets/sentences.py; test_home.py checks they match)
+CATEGORY_EN = {"灯 · 好黑": "Light · it's dark", "灯 · 开关": "Light · on / off",
+               "灯 · 间接关灯": "Light · off (indirect)", "询问 · 时间": "Ask · time",
+               "询问 · 地点": "Ask · place", "询问 · 天气": "Ask · weather", "打招呼": "Greetings",
+               "需求": "Needs", "疑问": "Questions", "感受": "Feelings", "时间": "Time",
+               "连词": "If / because", "描述": "Descriptions", "否定": "Negation"}
+MEANING_EN = {
+    "room black": 'The room is dark.',
+    "not see": "I can't see.",
+    "night not see": "It's night, I can't see.",
+    "bedroom black": 'The bedroom is dark.',
+    "lamp please": 'Light, please.',
+    "lamp on": 'Turn on the light.',
+    "lamp open": 'Turn on the light.',
+    "room black lamp please": "It's dark, please turn on the light.",
+    "wake": "I'm awake.",
+    "morning": 'Good morning!',
+    "lamp close": 'Turn off the light.',
+    "lamp finish": "I'm done with the light.",
+    "lamp not": 'No light, please.',
+    "all lamp close": 'Turn off all the lights.',
+    "sleep": 'Time to sleep.',
+    "lamp up": 'Make the light brighter.',
+    "lamp down": 'Dim the light.',
+    "sleepy go bed": "I'm sleepy, going to bed.",
+    "night sleep": 'Good night, time to sleep.',
+    "nap now": 'Nap time now.',
+    "shhh sleep": 'Shh, going to sleep.',
+    "eye owie": 'My eyes hurt, too bright.',
+    "morning sun": 'Morning, the sun is up.',
+    "bye go outside": "Bye, I'm going out.",
+    "time": 'What time is it?',
+    "now time": 'What time is it now?',
+    "where": 'Where is this?',
+    "minemy where": 'Where am I?',
+    "outside rain": 'Is it raining outside?',
+    "tomorrow rain": 'Will it rain tomorrow?',
+    "tomorrow snow": 'Will it snow tomorrow?',
+    "outside hot": 'Is it hot outside?',
+    "now sun": 'Is it sunny now?',
+    "cloud": 'Is it cloudy?',
+    "outside wet": 'Is it wet outside?',
+    "hello grandma": 'Hello, Grandma!',
+    "fine thankyou": 'I am fine. Thank you!',
+    "bye later": 'Bye, see you later!',
+    "minemy hungry": 'I am hungry.',
+    "thirsty water please": 'I am thirsty, I want to drink water, please.',
+    "haveto potty": 'I have to go to the bathroom.',
+    "sick head owie": 'I am sick, my head hurts.',
+    "wait please": 'Please wait.',
+    "dog where": 'Where is the dog?',
+    "that who": 'Who is that?',
+    "why cry": 'Why are you crying?',
+    "yourself hungry": 'Are you hungry?',
+    "yourself like pizza": 'Do you like pizza?',
+    "hesheit sad": 'He/she is sad.',
+    "minemy dog cute": 'My dog is cute.',
+    "like icecream hate carrot": 'I like ice cream, but I hate carrots.',
+    "yesterday rain": 'Yesterday it rained.',
+    "tomorrow weus go store": 'Tomorrow we want to go to the store.',
+    "finish go home": 'I already went home.',
+    "if rain weus stay home": 'If it rains, we will stay home.',
+    "sad because dog sick": 'I am sad because the dog is sick.',
+    "cat black": 'The cat is black.',
+    "sun hot": 'The sun is hot.',
+    "weus read story": 'We want to read a story.',
+    "dad callonphone": 'Dad is calling on the phone.',
+    "no not like": "No, I don't like it.",
+}
+
+
+def category(c: str) -> str:
+    return tr(c, CATEGORY_EN.get(c, c))
+
+
+def meaning(words: list[str], zh: str) -> str:
+    return tr(zh, MEANING_EN.get(" ".join(words), zh))
+
+
 # how each vocabulary key is written in the sentence strip (ASL gloss, upper case)
 GLOSS = {"hesheit": "HE/SHE", "weus": "WE", "minemy": "MY/I", "thankyou": "THANK-YOU",
          "haveto": "HAVE-TO", "callonphone": "CALL-ON-PHONE", "icecream": "ICE-CREAM",
@@ -104,12 +187,16 @@ def action_icon(tag: str | None) -> str:
     return TAGS[tag][0] if tag else ""
 
 
+def action_name(tag: str | None) -> str:
+    return tr(TAGS[tag][1], TAGS[tag][2]) if tag else ""
+
+
 def action_text(tag: str | None) -> str:
-    return " ".join(TAGS[tag]) if tag else ""
+    return f"{TAGS[tag][0]} {action_name(tag)}" if tag else ""
 
 
 def tag_tooltip(tag: str | None) -> str:
     """Hover text for the list icon: '灯：💡 开灯' or '询问：🕒 时间'."""
     if not tag:
         return ""
-    return ("灯：" if tag in ACTIONS else "询问：") + action_text(tag)
+    return (tr("灯：", "Light: ") if tag in ACTIONS else tr("询问：", "Asks: ")) + action_text(tag)

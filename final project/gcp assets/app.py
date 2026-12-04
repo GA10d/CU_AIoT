@@ -17,6 +17,7 @@ Endpoints (full spec in API.md):
     GET  /home/poll?after=N      the ESP32 fetches its commands (lamp, OLED screens)   } smart
     POST /home/words             a sentence typed as words, e.g. {"text": "lamp please"} } home,
     POST /home/command           a direct command: {"lamp": "on"} / {"text": ...}      } see
+    POST /home/reset             drop the sentence in progress (signed wrong: start over) }
     GET  /home/state             ESP32 status, sentence in progress, recent sentences } home.py
 
 Run:
@@ -633,9 +634,9 @@ def home_command():
     if body.get("lamp") in ("on", "off", "up", "down"):
         return jsonify(id=home.lamp(body["lamp"]))
     if body.get("text"):
-        from home_info import ascii_only, wrap
+        from home_info import ascii_only
         return jsonify(id=home.push({"type": "screen", "pages": [
-            {"title": str(body.get("title", "MESSAGE"))[:16], "lines": wrap(ascii_only(body["text"]))[:6],
+            {"title": str(body.get("title", "MESSAGE"))[:16], "text": ascii_only(body["text"]),
              "hold": float(body.get("hold", 10))}]}))
     if body.get("intent"):
         try:
@@ -644,6 +645,15 @@ def home_command():
             return jsonify(error=str(e)), 502
         return jsonify(id=home.push({"type": "screen", "pages": [{"hold": 15, **screen}]}), screen=screen)
     raise BadRequest('expected {"lamp": ...}, {"text": ...} or {"intent": ...}')
+
+
+@app.post("/home/reset")
+def home_reset():
+    """Signed wrong: drop the signs of the sentence in progress, so the next sign starts a
+    new sentence. {"device": "pi1"} for one device; {} for all."""
+    body = request.get_json(silent=True) or {}
+    _home_auth(body)
+    return jsonify(dropped=home.reset(body.get("device") or None))
 
 
 @app.get("/home/state")

@@ -102,6 +102,21 @@ class Home:
         if decision:
             self._decide(device, decision)
 
+    def reset(self, device: str | None = None) -> dict[str, list[str]]:
+        """Throw away the sentence in progress (all devices, or one): signed wrong, start over.
+        Returns the words dropped per device."""
+        with self.lock:
+            targets = [device] if device else list(self.decoders)
+            dropped = {}
+            for dev in targets:
+                d = self.decoders.get(dev)
+                if d is not None and d.pending:
+                    dropped[dev] = list(d.pending)
+                    d.signs = []
+        log.info("sentence reset %s: dropped %s", device or "all", dropped)
+        self.push({"type": "screen", "pages": [{"title": "RESET", "text": "Sign again.", "hold": 3}]})
+        return dropped
+
     def tick(self):
         now = time.time()
         with self.lock:
@@ -208,8 +223,9 @@ class Home:
             esp = [{**e, "online": now - e["last_seen"] < ESP_OFFLINE,
                     "age_s": round(now - e["last_seen"], 1)} for e in self.esp.values()]
             pending = {d: dec.pending for d, dec in self.decoders.items() if dec.pending}
-            return {"esp32": esp, "pending": pending, "sentences": list(self.history)[-20:],
-                    "seq": self.cmd_id}
+            preview = {d: dec.preview() for d, dec in self.decoders.items() if dec.pending}
+            return {"esp32": esp, "pending": pending, "preview": preview,
+                    "sentences": list(self.history)[-20:], "seq": self.cmd_id}
 
     def stream_info(self, device: str) -> dict:
         """Sentence state for a device's /stream reply (the Pi can show it)."""

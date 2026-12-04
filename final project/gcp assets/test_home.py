@@ -49,6 +49,8 @@ if teach.exists():
     theirs = sorted((tuple(w), tags[a]) for _, w, _, a in teach_sentences.SENTENCES)
     check("same sentences and intents as the teaching mode", ours == theirs,
           str(set(ours) ^ set(theirs)))
+    wrong = [s["words"] for s in SENTENCES if teach_sentences.MEANING_EN.get(" ".join(s["words"])) != s["text"]]
+    check("the teaching mode's English meanings are the server's sentences", not wrong, str(wrong))
 
 # --- decoder: typed sentences --------------------------------------------------------------
 bad = [s["words"] for s in SENTENCES
@@ -203,6 +205,21 @@ cmds = c.get("/home/poll", query_string={"after": seq}).json["commands"]
 check("a free sentence goes to the OLED as text", r.json["decisions"][0]["source"] == "grammar" and
       cmds[-1]["pages"][0] == {"title": "YESTERDAY PIZZA", "text": "Yesterday I ate pizza.", "hold": 8},
       str(cmds[-1]))
+# signed wrong: reset drops the sentence in progress
+server.home.on_sign("pi-test", sign("dog"))
+server.home.on_sign("pi-test", sign("hungry"))
+st = c.get("/home/state").json
+check("state shows the sentence in progress and its English", st["pending"].get("pi-test") == ["dog", "hungry"]
+      and st["preview"].get("pi-test") == "The dog is hungry.", str(st["pending"]) + str(st.get("preview")))
+seq = c.get("/home/poll", query_string={"after": -1}).json["seq"]
+r = c.post("/home/reset", json={})
+cmds = c.get("/home/poll", query_string={"after": seq}).json["commands"]
+check("POST /home/reset drops it", r.json["dropped"] == {"pi-test": ["dog", "hungry"]}
+      and not c.get("/home/state").json["pending"] and cmds[-1]["pages"][0]["title"] == "RESET", str(r.json))
+server.home.on_sign("pi-test", sign("lamp"))
+server.home.on_sign("pi-test", sign("close"))
+check("after a reset the next signs start a new sentence",
+      server.home.last["pi-test"]["text"] == "Turn off the light.", str(server.home.last.get("pi-test")))
 server.home.on_sign("mac-teach", sign("lamp"))
 check("teaching-mode clips are ignored", "mac-teach" not in server.home.state()["pending"])
 

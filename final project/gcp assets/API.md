@@ -225,7 +225,8 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 | `GET /home/poll?esp=esp32&after=N&lamp=L` | ESP32 每 0.5 秒调用一次，返回序号 N 之后的命令：`{"seq", "commands": [...]}`。`after=-1` 表示刚启动，只返回当前序号。`lamp` 是 ESP32 当前的亮度档位（0–4），会显示在 `/home/state` 里 |
 | `POST /home/words` | 不比手语，直接输入一句话的单词：`{"text": "lamp please"}` 或 `{"words": [...]}`，流程和比手语完全一样 |
 | `POST /home/command` | 直接发命令：`{"lamp": "on\|off\|up\|down"}`、`{"text": "Hello", "title": "MESSAGE"}`、`{"intent": "time"}` |
-| `GET /home/state` | ESP32 是否在线、最近一次轮询、各设备正在比的句子、最近 20 句话 |
+| `POST /home/reset` | 比错了，重新开始：丢掉正在比的这句话已经认出的词（`{"device": "pi1"}` 只清这台设备，`{}` 清全部），OLED 显示 `RESET`。返回 `{"dropped": {"pi1": ["dog", "hungry"]}}`。Mac GUI 的「重置句子」按钮用的就是它 |
+| `GET /home/state` | ESP32 是否在线、最近一次轮询、各设备正在比的句子（`pending`：已认出的词；`preview`：目前翻译出的英文）、最近 20 句话 |
 
 命令有两种：
 
