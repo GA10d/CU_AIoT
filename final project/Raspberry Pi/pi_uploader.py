@@ -38,7 +38,7 @@ import numpy as np
 
 from uploader import StreamUploader
 
-DEFAULT_SERVER = os.environ.get("ASL_SERVER", "http://104.196.110.57:5000")
+DEFAULT_SERVER = os.environ.get("ASL_SERVER", "http://34.74.231.112:5000")
 
 HAND = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10),
         (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (0, 17),

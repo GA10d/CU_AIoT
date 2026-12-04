@@ -54,7 +54,7 @@ python pi_uploader.py --video clip.mp4                 # 用视频文件代替�
 python pi_uploader.py --extract local                  # 在本机跑 MediaPipe，只上传关键点
 ```
 
-**服务器地址**默认是 `http://104.196.110.57:5000`，也就是现在 `lab6-server` 的地址。虚拟机重启后 IP 可能会变，到时候用 `--server` 指定新地址，或者设环境变量 `ASL_SERVER`。
+**服务器地址**默认是 `http://34.74.231.112:5000`，也就是现在 `lab6-server` 的地址。虚拟机重启后 IP 可能会变，到时候用 `--server` 指定新地址，或者设环境变量 `ASL_SERVER`。
 
 预览窗口里：
 - 左上角是实际上传的帧率、每帧大小、服务器往返延迟，以及服务器每帧提取用了多少毫秒；
