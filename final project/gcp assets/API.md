@@ -189,3 +189,62 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 - 其他返回字段：`partial`、`active`（同 `/stream`），`queued`（还在排队的帧数，持续变大说明服务器跟不上，应该降低帧率），`dropped`（排队超过 60 帧时丢掉的最老帧数），`extract_ms`（服务器每帧提取耗时），`hands`（最近一帧是否检测到左手、右手），`face`。
 - JPEG 头不对返回 400；服务器没装 mediapipe 时返回 503（`GET /health` 里 `frame_upload` 为 false）。
 - 提取出的关键点同样会进监视接口，Mac 监视界面照常显示骨骼。
+
+## 6. 智能家居：句子、灯和 OLED（`/home/*`）
+
+服务器把每个设备连续认出的单词匹配成句子（见 README），结果变成发给 ESP32 的命令。ESP32 的代码在 `../esp 32/`。
+
+### 树莓派能拿到什么
+
+`/stream`、`/stream_frames`、`/stream/end` 的返回里多了一个 `sentence` 字段：
+
+```json
+"sentence": {"pending": ["room", "black"],
+             "last": {"matched": true, "text": "It's dark, please turn on the light.", "zh": "好黑，请开灯",
+                      "intent": "lamp:on", "words": ["room", "black", "lamp", "please"], "reason": "complete"}}
+```
+
+- `pending`：这句话目前已经认出的词。
+- `last`：这个设备最近完成的一句话。
+- `intent` 的取值：`lamp:on`、`lamp:off`、`lamp:up`、`lamp:down`、`time`、`place`、`weather:rain_now`、`weather:rain_tomorrow`、`weather:snow_tomorrow`、`weather:hot`、`weather:sun`、`weather:cloud`、`weather:wet`；只显示句子的为 `null`。
+- `reason` 表示这句话为什么结束：
+  - `complete`：已经是完整的一句话；
+  - `gap`：手放下停了 2.5 秒；
+  - `next`：下一个手势接不上这句话；
+  - `flush`：流结束了。
+
+### 接口
+
+| 接口 | 作用 |
+|---|---|
+| `GET /home/poll?esp=esp32&after=N&lamp=L` | ESP32 每 0.5 秒调用一次，返回序号 N 之后的命令：`{"seq", "commands": [...]}`。`after=-1` 表示刚启动，只返回当前序号。`lamp` 是 ESP32 当前的亮度档位（0–4），会显示在 `/home/state` 里 |
+| `POST /home/words` | 不比手语，直接输入一句话的单词：`{"text": "lamp please"}` 或 `{"words": [...]}`，流程和比手语完全一样 |
+| `POST /home/command` | 直接发命令：`{"lamp": "on\|off\|up\|down"}`、`{"text": "Hello", "title": "MESSAGE"}`、`{"intent": "time"}` |
+| `GET /home/state` | ESP32 是否在线、最近一次轮询、各设备正在比的句子、最近 20 句话 |
+
+命令有两种：
+
+```json
+{"id": 7, "type": "lamp", "action": "on"}
+{"id": 8, "type": "screen", "pages": [
+    {"title": "OUTSIDE RAIN", "lines": ["Is it", "raining", "outside?"], "scale": 2, "hold": 3},
+    {"title": "LOOKING UP...", "lines": ["Is it raining", "outside?"], "hold": 10, "placeholder": true}]}
+```
+
+- 每一页显示 `hold` 秒，然后翻到下一页；最后一页显示完，回到空闲画面。
+- 页面里的字段：
+  - `title`：顶上反色的标题栏，最多 16 个字符；
+  - `big`：一行 2 倍大字，最多 8 个字符；
+  - `clock`：`{"h", "m", "s"}`，显示一个会走的时钟；
+  - `lines`：普通文字，每行 16 个字符；`"scale": 2` 时每行 8 个字符。
+- 只能用 ASCII 字符，因为 OLED 的字库里只有这些。
+- 带 `"then": true` 的屏幕命令，会排在当前这一页后面显示，而不是立刻替换它。查询结果用的就是这种：句子先显示满 3 秒，再显示答案；遇到标了 `placeholder` 的「LOOKING UP...」页则直接替换。
+
+### 其他设置（环境变量）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SENTENCE_GAP` | 2.5 | 手放下停多少秒算一句话结束 |
+| `HOME_IGNORE_DEVICES` | `mac-test,mac-teach` | 这些设备的手势不参与句子匹配（Mac 的测试模式和教学模式） |
+| `HOME_TOKEN` | 空 | 设置后，`/home/poll`、`/home/words`、`/home/command` 都要带上 `?token=...`；ESP32 的 `config.py` 里也要填同一个值 |
+| `HOME_LAT`、`HOME_LON`、`HOME_CITY`、`HOME_TZ` | 空 | 固定家的位置，不按 IP 查 |

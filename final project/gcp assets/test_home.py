@@ -1,0 +1,178 @@
+"""Tests for the sentence decoder and the smart-home endpoints. No network needed: the
+time / place / weather lookups are replaced by a fake.
+
+    python test_home.py
+"""
+
+import sys
+import time
+from pathlib import Path
+
+from sentence_decoder import SentenceDecoder
+from sentences import SENTENCES
+
+failures = 0
+
+
+def check(name: str, ok: bool, detail: str = ""):
+    global failures
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+
+
+def sign(word, prob=0.9, *others, t=0.0):
+    """A recognised sign: top-1 `word`, then (candidate, prob) pairs."""
+    top = [{"word": word, "prob": prob}] + [{"word": w, "prob": p} for w, p in others]
+    return {"word": word, "prob": prob, "top": top}
+
+
+def texts(decisions):
+    return [(d.sentence["text"] if d.sentence else None, d.reason) for d in decisions]
+
+
+# --- the sentence table ------------------------------------------------------------------
+vocab_file = Path(__file__).resolve().parent / "models" / "sign_to_prediction_index_map.json"
+if vocab_file.exists():
+    import json
+    vocab = json.loads(vocab_file.read_text())
+    missing = sorted({w for s in SENTENCES for w in s["words"] if w not in vocab})
+    check("every sentence word is in the model vocabulary", not missing, str(missing))
+check("sentences are unique", len({tuple(s["words"]) for s in SENTENCES}) == len(SENTENCES))
+check("OLED text is ASCII", all(all(32 <= ord(c) < 127 for c in s["text"]) for s in SENTENCES))
+teach = Path(__file__).resolve().parent.parent / "mac gui" / "teach_sentences.py"
+if teach.exists():
+    sys.path.insert(0, str(teach.parent))
+    import teach_sentences
+    tags = {"on": "lamp:on", "off": "lamp:off", "up": "lamp:up", "down": "lamp:down", "time": "time",
+            "place": "place", "weather": "weather", None: None}
+    ours = sorted((tuple(s["words"]), (s["intent"] or "").split(":")[0] if s["intent"] and not s["intent"].startswith("lamp") else s["intent"]) for s in SENTENCES)
+    theirs = sorted((tuple(w), tags[a]) for _, w, _, a in teach_sentences.SENTENCES)
+    check("same sentences and intents as the teaching mode", ours == theirs,
+          str(set(ours) ^ set(theirs)))
+
+# --- decoder: typed sentences --------------------------------------------------------------
+bad = [s["words"] for s in SENTENCES
+       if [d.sentence for d in SentenceDecoder(SENTENCES).decode(s["words"])] != [s]]
+check("every sentence decodes to itself", not bad, str(bad))
+
+# --- decoder: streaming behaviour --------------------------------------------------------
+d = SentenceDecoder(SENTENCES, gap=2.5)
+check("LAMP alone waits", d.add(sign("lamp"), 0.0) == [] and d.pending == ["lamp"])
+out = d.add(sign("on"), 1.0)
+check("LAMP ON completes at once", texts(out) == [("Turn on the light.", "complete")], str(texts(out)))
+
+d = SentenceDecoder(SENTENCES, gap=2.5)
+check("MORNING waits (could become MORNING SUN)", d.add(sign("morning"), 0.0) == [])
+check("no decision before the pause", d.tick(2.0) is None)
+check("still signing: no decision", d.tick(5.0, active=True) is None)
+check("pause ends it: Good morning", texts([d.tick(5.0)]) == [("Good morning!", "gap")])
+
+d = SentenceDecoder(SENTENCES)
+d.add(sign("morning"), 0.0)
+check("MORNING SUN", texts(d.add(sign("sun"), 1.0)) == [("Morning, the sun is up.", "complete")])
+
+# second candidate: OUTSIDE recognised as "cat", RAIN fine -> context fixes it
+d = SentenceDecoder(SENTENCES)
+d.add(sign("cat", 0.55, ("outside", 0.3), ("dog", 0.05)), 0.0)
+out = d.add(sign("rain", 0.8), 1.0)
+check("2nd candidate fixed by context (CAT->OUTSIDE RAIN)", texts(out) == [("Is it raining outside?", "complete")],
+      str(texts(out)))
+
+# a stray sign inside a sentence
+d = SentenceDecoder(SENTENCES)
+out = []
+for w in ("lamp", "yes", "please"):
+    out += d.add(sign(w), 0.0)
+out += [d.flush()] if d.pending else []
+check("a stray sign is skipped (LAMP yes PLEASE)", texts(out)[-1][0] == "Light, please.", str(texts(out)))
+
+# a skipped word in a long sentence, finished by the pause
+d = SentenceDecoder(SENTENCES)
+for w in ("room", "lamp", "please"):
+    d.add(sign(w), 0.0)
+out = d.tick(10.0)
+check("a missed word (ROOM _ LAMP PLEASE)", texts([out]) == [("It's dark, please turn on the light.", "gap")],
+      str(texts([out])))
+
+# two sentences without a pause
+d = SentenceDecoder(SENTENCES)
+out = []
+for w in ("now", "time", "lamp", "close"):
+    out += d.add(sign(w), 0.0)
+check("two sentences back to back", texts(out) == [("What time is it now?", "complete"),
+                                                   ("Turn off the light.", "complete")], str(texts(out)))
+
+# no sentence
+d = SentenceDecoder(SENTENCES)
+out = d.add(sign("dog"), 0.0) + d.add(sign("hungry"), 0.0) + ([d.flush()] if d.pending else [])
+check("unknown sentence -> no match", out and all(o.sentence is None for o in out) and
+      [w for o in out for w in o.words] == ["dog", "hungry"], str(texts(out)))
+
+# one-word sentences need a confident sign
+d = SentenceDecoder(SENTENCES)
+out = d.add(sign("sleep", 0.3, ("sleepy", 0.25)), 0.0) + ([d.flush()] if d.pending else [])
+check("a doubtful one-word sentence is not accepted", len(out) == 1 and out[0].sentence is None, str(texts(out)))
+
+# --- Home + Flask endpoints ------------------------------------------------------------
+import app as server  # noqa: E402
+
+answers = []
+
+
+def fake_answer(intent, ip):
+    answers.append((intent, ip))
+    return {"title": intent.upper()[:16], "lines": ["fake answer"]}
+
+
+server.home.answer = fake_answer
+c = server.app.test_client()
+
+r = c.get("/home/poll", query_string={"after": -1, "lamp": 0}, environ_base={"REMOTE_ADDR": "8.8.8.8"})
+check("ESP32 first poll: no old commands", r.status_code == 200 and r.json["commands"] == [], str(r.json))
+seq = r.json["seq"]
+
+r = c.post("/home/words", json={"text": "lamp please"})
+check("POST /home/words lamp please", r.status_code == 200 and r.json["decisions"][0]["intent"] == "lamp:on",
+      str(r.json))
+ESP = {"REMOTE_ADDR": "8.8.8.8"}
+r = c.get("/home/poll", query_string={"after": seq, "lamp": 0}, environ_base=ESP)
+cmds = r.json["commands"]
+check("ESP32 gets lamp on + a screen", [x["type"] for x in cmds] == ["lamp", "screen"] and cmds[0]["action"] == "on",
+      str(cmds))
+check("screen shows the sentence", cmds[1]["pages"][0]["title"] == "LIGHT ON" and
+      "Light," in cmds[1]["pages"][0]["lines"], str(cmds[1]))
+seq = r.json["seq"]
+
+r = c.post("/home/words", json={"text": "outside rain"})
+for _ in range(50):
+    if answers:
+        break
+    time.sleep(0.05)
+time.sleep(0.1)
+r = c.get("/home/poll", query_string={"after": seq}, environ_base=ESP)
+cmds = r.json["commands"]
+check("weather sentence: sentence page, then the answer",
+      len(cmds) == 2 and cmds[0]["pages"][1].get("placeholder") and cmds[1].get("then")
+      and cmds[1]["pages"][0]["lines"] == ["fake answer"], str(cmds))
+check("answer looked up for the ESP32's IP", answers and answers[-1] == ("weather:rain_now", "8.8.8.8"), str(answers))
+
+r = c.post("/home/words", json={"text": "lamp fly"})
+check("unknown word -> 400", r.status_code == 400, str(r.json))
+r = c.post("/home/command", json={"lamp": "off"})
+check("POST /home/command lamp off", r.status_code == 200)
+r = c.get("/home/state")
+check("GET /home/state", r.status_code == 200 and r.json["esp32"] and r.json["esp32"][0]["online"], str(r.json)[:200])
+
+# live signs through the same path the stream uses
+seq = c.get("/home/poll", query_string={"after": -1}).json["seq"]
+server.home.on_sign("pi-test", sign("lamp"))
+server.home.on_sign("pi-test", sign("close"))
+cmds = c.get("/home/poll", query_string={"after": seq}).json["commands"]
+check("live signs LAMP CLOSE -> lamp off", [x.get("action") for x in cmds if x["type"] == "lamp"] == ["off"]
+      and cmds[0]["pages"][0]["title"] == "SIGNING...", str(cmds)[:300])
+server.home.on_sign("mac-teach", sign("lamp"))
+check("teaching-mode clips are ignored", "mac-teach" not in server.home.state()["pending"])
+
+print()
+print("all passed" if not failures else f"{failures} FAILED")
+sys.exit(1 if failures else 0)

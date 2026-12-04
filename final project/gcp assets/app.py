@@ -14,6 +14,10 @@ Endpoints (full spec in API.md):
     POST /stream/end?device=pi1  end of a live stream (recognise the sign in progress)
     GET  /monitor/frames?after=N every frame received since N (.npz)  } used by the Mac
     GET  /monitor/results?after=N every result since N (JSON)         } monitor GUI
+    GET  /home/poll?after=N      the ESP32 fetches its commands (lamp, OLED screens)   } smart
+    POST /home/words             a sentence typed as words, e.g. {"text": "lamp please"} } home,
+    POST /home/command           a direct command: {"lamp": "on"} / {"text": ...}      } see
+    GET  /home/state             ESP32 status, sentence in progress, recent sentences } home.py
 
 Run:
     python app.py                                        # dev server on 0.0.0.0:5000
@@ -34,6 +38,7 @@ from flask import Flask, Response, jsonify, request
 
 import extractor
 from landmarks import LEFT_HAND, RIGHT_HAND, as_landmarks, trim_to_hands
+from home import Home
 from monitor import Monitor
 from monitor import SEG_STATES
 from segmentation import TARGET_FPS, OnlineSegmenter, height_to_y, resample, segment_signs
@@ -56,6 +61,7 @@ app.json.sort_keys = False
 model = SignWordModel()
 model_lock = threading.Lock()   # a TFLite interpreter must not run on two threads at once
 monitor = Monitor()
+HOME_TOKEN = os.environ.get("HOME_TOKEN", "")   # if set, /home/* needs ?token=...
 
 
 class BadRequest(Exception):
@@ -234,6 +240,7 @@ def predict():
     if show:
         monitor.add_result(kind="predict", device=device, clip=clip,
                            start_s=0.0, end_s=round(float(ts[-1] - ts[0]), 3), **res)
+        home.on_sign(device, res)
     out = _with_warnings({**res, "frames_in": len(lm)}, ts)
     out["total_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     app.logger.info("predict %s %d frames -> %s %.2f", device, len(lm), r.word, r.prob)
@@ -255,6 +262,8 @@ def segment():
         span = {"start_s": round(float(ts[a] - ts[0]), 3), "end_s": round(float(ts[b] - ts[0]), 3)}
         segments.append({"start_frame": a, "end_frame": b, **span, **res})
         monitor.add_result(kind="segment", device=device, clip=clip, **span, **res)
+        home.on_sign(device, res)
+    home.flush(device)          # an uploaded clip is a whole sentence
     out = {
         # confident words only; low-confidence ones are usually signs outside the vocabulary
         "text": " ".join(s["label"] for s in segments if s["word"] and not s["low_confidence"]),
@@ -387,6 +396,14 @@ streams: dict[str, StreamState] = {}
 streams_lock = threading.Lock()
 
 
+def _signing(device: str) -> bool:
+    st = streams.get(device)
+    return st is not None and st.seg.active
+
+
+home = Home(is_active=_signing)   # signs -> sentences -> lamp / OLED commands for the ESP32
+
+
 def _stream_state(device: str, fresh: str | None = None) -> StreamState:
     """The device's live stream; a new one if `fresh` (the reason) or the old one went idle."""
     stale = []
@@ -416,6 +433,7 @@ def _finish(st: StreamState, device: str, done, k: int) -> dict:
     span = {"start_s": round(float(ts[0] - st.t0), 3), "end_s": round(float(ts[-1] - st.t0), 3)}
     st.partial = None
     item = monitor.add_result(kind="stream", device=device, clip=st.clip, **span, **res)
+    home.on_sign(device, res)
     app.logger.info("stream %s %.2f-%.2fs -> %s %.2f", device, span["start_s"], span["end_s"],
                     res["word"], res["prob"])
     return {"id": item["id"], **span, **res}
@@ -476,10 +494,11 @@ def _seg_json(st: StreamState) -> dict:
     return info
 
 
-def _stream_reply(st: StreamState, **fields):
+def _stream_reply(st: StreamState, device: str, **fields):
     new, st.new_reason = st.new_reason, None
     return jsonify(results=fields.pop("results"), active=st.seg.active, partial=st.partial,
-                   seg=_seg_json(st), new_stream=new, clip=st.clip, **fields)
+                   seg=_seg_json(st), new_stream=new, clip=st.clip,
+                   sentence=home.stream_info(device), **fields)
 
 
 @app.post("/stream")
@@ -494,7 +513,7 @@ def stream():
         if len(ts):
             st.next_t = st.last_ts + 1.0 / fps
             st.last_in = st.last_ts
-        return _stream_reply(st, results=finished, frames_in=len(lm),
+        return _stream_reply(st, device, results=finished, frames_in=len(lm),
                              stream_time=round(st.last_ts - (st.t0 or 0), 3))
 
 
@@ -520,7 +539,7 @@ def stream_frames():
         st.drain()
     with st.qcv:
         queued, dropped = len(st.frame_q), st.dropped
-    return _stream_reply(st, results=st.take_pending(),
+    return _stream_reply(st, device, results=st.take_pending(),
                    frames_in=len(jpegs), queued=queued, dropped=dropped,
                    stream_time=round(max(st.last_ts - (st.t0 or st.last_ts), 0.0), 3),
                    extract_ms=round(st.extract_ms, 1), hands=st.hands, face=st.face)
@@ -540,7 +559,8 @@ def stream_end():
         finished = [_finish(st, device, done, _top_k(body))] if done is not None else []
     finished = st.take_pending() + finished
     st.close()
-    return jsonify(results=finished)
+    home.flush(device)
+    return jsonify(results=finished, sentence=home.stream_info(device))
 
 
 # --------------------------------------------------------------------------------------
@@ -564,6 +584,71 @@ def monitor_results():
                 for d, s in streams.items() if s.partial and s.seg.active}
     return jsonify(results=monitor.results_after(after), partial=live,
                    last_seq=monitor.last_seq, server_time=now)
+
+
+# --------------------------------------------------------------------------------------
+# Routes: smart home (ESP32 lamp + OLED), see home.py
+# --------------------------------------------------------------------------------------
+
+def _home_auth(body: dict):
+    if HOME_TOKEN and str(_param("token", body) or "") != HOME_TOKEN:
+        raise BadRequest("wrong or missing token")
+
+
+def _client_ip() -> str | None:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() or request.remote_addr
+
+
+@app.get("/home/poll")
+def home_poll():
+    """The ESP32 asks for new commands. ?esp=esp32&after=<last id>&lamp=<level 0-4>"""
+    _home_auth({})
+    after = request.args.get("after", type=int, default=-1)
+    state = {"lamp": request.args.get("lamp", type=int)}
+    return jsonify(home.poll(request.args.get("esp", "esp32"), _client_ip(), after, state))
+
+
+@app.post("/home/words")
+def home_words():
+    """A sentence as words, without signing: {"text": "lamp please"} or {"words": [...]}.
+    Runs exactly like signed words (sentence matching, lamp, OLED)."""
+    body = request.get_json(silent=True) or dict(request.form) or {}
+    _home_auth(body)
+    words = body.get("words") or str(body.get("text") or _param("text", body) or "").replace(",", " ").split()
+    words = [str(w).lower().replace("-", "").replace("_", "") for w in words]
+    unknown = [w for w in words if w not in model.words]
+    if not words or unknown:
+        raise BadRequest(f"unknown words: {unknown}" if unknown else "no words given")
+    return jsonify(decisions=home.typed(words, device=str(body.get("device", "typed")),
+                                        ip=body.get("ip")))
+
+
+@app.post("/home/command")
+def home_command():
+    """Direct commands for testing the ESP32: {"lamp": "on|off|up|down"}, {"text": "..."},
+    {"intent": "time" | "place" | "weather:rain_now" | ...}."""
+    body = request.get_json(silent=True) or {}
+    _home_auth(body)
+    if body.get("lamp") in ("on", "off", "up", "down"):
+        return jsonify(id=home.lamp(body["lamp"]))
+    if body.get("text"):
+        from home_info import ascii_only, wrap
+        return jsonify(id=home.push({"type": "screen", "pages": [
+            {"title": str(body.get("title", "MESSAGE"))[:16], "lines": wrap(ascii_only(body["text"]))[:6],
+             "hold": float(body.get("hold", 10))}]}))
+    if body.get("intent"):
+        try:
+            screen = home.answer(body["intent"], body.get("ip") or home._esp_ip())
+        except Exception as e:  # noqa: BLE001
+            return jsonify(error=str(e)), 502
+        return jsonify(id=home.push({"type": "screen", "pages": [{"hold": 15, **screen}]}), screen=screen)
+    raise BadRequest('expected {"lamp": ...}, {"text": ...} or {"intent": ...}')
+
+
+@app.get("/home/state")
+def home_state():
+    return jsonify(home.state())
 
 
 if __name__ == "__main__":
