@@ -200,17 +200,22 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 
 ```json
 "sentence": {"pending": ["room", "black"],
-             "last": {"matched": true, "text": "It's dark, please turn on the light.", "zh": "好黑，请开灯",
-                      "intent": "lamp:on", "words": ["room", "black", "lamp", "please"], "reason": "complete"}}
+             "last": {"matched": true, "source": "template", "text": "It's dark, please turn on the light.",
+                      "intent": "lamp:on", "gloss": ["room", "black", "lamp", "please"],
+                      "words": ["room", "black", "lamp", "please"], "reason": "complete"}}
 ```
 
 - `pending`：这句话目前已经认出的词。
 - `last`：这个设备最近完成的一句话。
+  - `source`：`template` 表示匹配上了模板；`grammar` 表示没有模板，由语法规则翻译（例如 YESTERDAY PIZZA → `Yesterday I ate pizza.`）；`null` 表示没看懂，这时 `matched` 是 false、`text` 是 null。
+  - `gloss`：句子实际用的词。语法翻译时，可能是某个手势的第 2、3 候选。
+  - `words`：每个手势的首选词。
 - `intent` 的取值：`lamp:on`、`lamp:off`、`lamp:up`、`lamp:down`、`time`、`place`、`weather:rain_now`、`weather:rain_tomorrow`、`weather:snow_tomorrow`、`weather:hot`、`weather:sun`、`weather:cloud`、`weather:wet`；只显示句子的为 `null`。
 - `reason` 表示这句话为什么结束：
   - `complete`：已经是完整的一句话；
   - `gap`：手放下停了 2.5 秒；
   - `next`：下一个手势接不上这句话；
+  - `max`：已经比了 8 个手势；
   - `flush`：流结束了。
 
 ### 接口
@@ -227,13 +232,20 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 ```json
 {"id": 7, "type": "lamp", "action": "on"}
 {"id": 8, "type": "screen", "pages": [
-    {"title": "OUTSIDE RAIN", "lines": ["Is it", "raining", "outside?"], "scale": 2, "hold": 3},
+    {"title": "OUTSIDE RAIN", "text": "Is it raining outside?", "hold": 3},
     {"title": "LOOKING UP...", "lines": ["Is it raining", "outside?"], "hold": 10, "placeholder": true}]}
 ```
 
 - 每一页显示 `hold` 秒，然后翻到下一页；最后一页显示完，回到空闲画面。
 - 页面里的字段：
   - `title`：顶上反色的标题栏，最多 16 个字符；
+  - `text`：一句话。ESP32 自动换行，并选能放下的最大字号：
+    - 3 倍：每行 5 个字符，2 行；
+    - 2 倍：每行 8 个字符，3 行；
+    - 2 倍高、1 倍宽：每行 16 个字符，3 行；
+    - 1 倍：每行 16 个字符，6 行；
+    - 还放不下，就去掉标题栏（7 行）；再放不下就每 1.5 秒往上滚一行。
+    - 单词不会被拆开，放不下一个单词的字号直接跳过；
   - `big`：一行 2 倍大字，最多 8 个字符；
   - `clock`：`{"h", "m", "s"}`，显示一个会走的时钟；
   - `lines`：普通文字，每行 16 个字符；`"scale": 2` 时每行 8 个字符。

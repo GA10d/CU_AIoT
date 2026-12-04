@@ -3,7 +3,7 @@
 树莓派拍到的手语，经 GCP 服务器识别成单词，再拼成一句话。这句话的结果会出现在 ESP32 上：
 - **控灯的句子**（ROOM BLACK、LAMP PLEASE、SLEEP……）：开灯、关灯、调亮或调暗 GPIO25 上的 LED；
 - **询问的句子**：TIME、WHERE、OUTSIDE RAIN……先在 OLED 上显示这句话，再显示答案（时间、地点、天气）；
-- **其他句子**：在 OLED 上显示完整的英文句子。
+- **其他句子**：在 OLED 上显示翻译好的英文句子，例如 YESTERDAY PIZZA → Yesterday I ate pizza. 字号随句子长短自动变化。
 
 ```
 树莓派 ──JPEG──> GCP 服务器 ──单词──> 句子匹配 ──命令队列──> ESP32 每 0.5 秒来取一次
@@ -40,10 +40,10 @@ ESP32 在家里的路由器后面，云上的服务器连不进来。所以和 l
 | 时候 | 显示 |
 |---|---|
 | 平时 | 「ASL HOME」、灯的开关和亮度条、上一句话、ESP32 的 IP；服务器连不上时最下面显示「Server offline」 |
-| 正在比一句话 | 「SIGNING...」和已经认出的词，比如 `ROOM BLACK` |
-| 一句话结束 | 标题是手语词，下面用大字显示英文句子，比如 `LIGHT ON` / `Light, please.` |
+| 正在比一句话 | 「SIGNING...」、已经认出的词，横线下面是目前翻译出来的句子 |
+| 一句话结束 | 标题是手语词，下面是英文句子。字号按长短自动选：`Mom!` 用 3 倍字，`Turn on the light.` 用 2 倍，`Yesterday I ate pizza.` 用 2 倍高的窄字，更长的用 1 倍字；再长就去掉标题，还放不下就慢慢往上滚 |
 | 询问的句子 | 先显示句子 3 秒，再显示答案 15 秒：TIME 是会走的时钟、日期和城市；WEATHER 是 YES / NO 和温度、天气；PLACE 是城市和经纬度 |
-| 没有匹配的句子 | 「?」和认出的词，例如 `Signed: DOG HUNGRY` / `No sentence` |
+| 没看懂 | 「?」和认出的词，最后一行是 `Not understood`。只在手势都很没把握时出现，其他情况都会翻译成一句话 |
 
 答案由服务器查好再发过来，ESP32 不用自己调 API：
 - **位置**：根据 ESP32 的公网 IP，在 ip-api.com 上查，就是 ESP32 发轮询请求时用的那个地址；
@@ -73,7 +73,7 @@ curl http://34.74.231.112:5000/home/state
 | 文件 | 作用 |
 |---|---|
 | `main.py` | 连 Wi-Fi、轮询服务器、执行命令、PWM 控灯（带 0.4 秒渐变） |
-| `screen.py` | OLED 上的页面：标题栏、2 倍大字、会走的时钟、空闲画面 |
+| `screen.py` | OLED 上的页面：标题栏、自动选字号的句子（换行、滚动）、会走的时钟、空闲画面 |
 | `oled.py` | SSD1306 / SH1106 的 I2C 驱动（不需要另外装 `ssd1306.py`） |
 | `config.example.py` | 设置：Wi-Fi、服务器地址、引脚、OLED 型号 |
 | `flash.sh` | 用 mpremote 上传并重启 |

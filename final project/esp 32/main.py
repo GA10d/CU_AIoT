@@ -143,7 +143,7 @@ def run_command(cmd, lamp, screen):
         screen.show(cmd.get("pages", []), then=cmd.get("then", False))
         for page in cmd.get("pages", []):
             if page.get("title") and page.get("title") not in ("SIGNING...", "LOOKING UP...", "?"):
-                screen.set_status(last=" ".join(page.get("lines", []))[:16])
+                screen.set_status(last=(page.get("text") or " ".join(page.get("lines", [])))[:16])
                 break
 
 

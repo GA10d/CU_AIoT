@@ -1,8 +1,9 @@
 """The sentences the home assistant understands, built only from the word model's vocabulary.
 
 Each entry: gloss words (vocabulary keys, in ASL order), the English sentence shown on the
-ESP32's OLED (ASCII only: the OLED font has no other glyphs), the Chinese meaning, and the
-intent the sentence triggers:
+ESP32's OLED (ASCII only: the OLED font has no other glyphs; None = written by translate.py,
+the same grammar that handles signs matching no template), the Chinese meaning (for the
+teaching mode), and the intent the sentence triggers:
 
     lamp:on / lamp:off / lamp:up / lamp:down     the lamp on the ESP32 (GPIO25 / A1)
     time                                         local time, from the ESP32's IP location
@@ -15,13 +16,16 @@ The word lists match `mac gui/teach_sentences.py` (the teaching mode), which tes
 
 from __future__ import annotations
 
+from translate import translate
+
 SENTENCES: list[dict] = []
 
 
 def _add(group: str, rows: list[tuple]):
     for words, text, zh, intent in rows:
-        SENTENCES.append({"id": len(SENTENCES), "group": group, "words": words.split(),
-                          "text": text, "zh": zh, "intent": intent})
+        words = words.split()
+        SENTENCES.append({"id": len(SENTENCES), "group": group, "words": words,
+                          "text": text or translate(words), "zh": zh, "intent": intent})
 
 
 _add("lamp", [
@@ -66,32 +70,32 @@ _add("query", [
 ])
 
 _add("general", [
-    ("hello grandma", "Hello, Grandma!", "奶奶好", None),
-    ("fine thankyou", "I'm fine, thank you.", "我很好，谢谢", None),
-    ("bye later", "Bye, see you later.", "再见，回头见", None),
-    ("minemy hungry", "I'm hungry.", "我饿了", None),
-    ("thirsty water please", "I'm thirsty. Water, please.", "渴了，请给我水", None),
-    ("haveto potty", "I need the bathroom.", "我要上厕所", None),
-    ("sick head owie", "I'm sick, my head hurts.", "生病了，头疼", None),
-    ("wait please", "Please wait.", "请等一下", None),
-    ("dog where", "Where is the dog?", "狗在哪？", None),
-    ("that who", "Who is that?", "那是谁？", None),
-    ("why cry", "Why are you crying?", "为什么哭？", None),
-    ("yourself hungry", "Are you hungry?", "你饿吗？", None),
-    ("yourself like pizza", "Do you like pizza?", "你喜欢披萨吗？", None),
-    ("hesheit sad", "He/she is sad.", "他/她很难过", None),
-    ("minemy dog cute", "My dog is cute.", "我的狗很可爱", None),
-    ("like icecream hate carrot", "I like ice cream, I hate carrots.", "喜欢冰淇淋，讨厌胡萝卜", None),
-    ("yesterday rain", "It rained yesterday.", "昨天下雨了", None),
-    ("tomorrow weus go store", "Tomorrow we go to the store.", "明天我们去商店", None),
-    ("finish go home", "Done. Going home.", "做完了，回家", None),
-    ("if rain weus stay home", "If it rains, we stay home.", "如果下雨，我们就待在家", None),
-    ("sad because dog sick", "Sad, because the dog is sick.", "难过，因为狗病了", None),
-    ("cat black", "A black cat.", "黑猫", None),
-    ("sun hot", "The sun is hot.", "太阳很热", None),
-    ("weus read story", "We read a story.", "我们读故事", None),
-    ("dad callonphone", "Dad is on the phone.", "爸爸在打电话", None),
-    ("no not like", "No, I don't like it.", "不，不喜欢", None),
+    ("hello grandma", None, "奶奶好", None),
+    ("fine thankyou", None, "我很好，谢谢", None),
+    ("bye later", None, "再见，回头见", None),
+    ("minemy hungry", None, "我饿了", None),
+    ("thirsty water please", None, "渴了，请给我水", None),
+    ("haveto potty", None, "我要上厕所", None),
+    ("sick head owie", None, "生病了，头疼", None),
+    ("wait please", None, "请等一下", None),
+    ("dog where", None, "狗在哪？", None),
+    ("that who", None, "那是谁？", None),
+    ("why cry", None, "为什么哭？", None),
+    ("yourself hungry", None, "你饿吗？", None),
+    ("yourself like pizza", None, "你喜欢披萨吗？", None),
+    ("hesheit sad", None, "他/她很难过", None),
+    ("minemy dog cute", None, "我的狗很可爱", None),
+    ("like icecream hate carrot", None, "喜欢冰淇淋，讨厌胡萝卜", None),
+    ("yesterday rain", None, "昨天下雨了", None),
+    ("tomorrow weus go store", None, "明天我们去商店", None),
+    ("finish go home", None, "做完了，回家", None),
+    ("if rain weus stay home", None, "如果下雨，我们就待在家", None),
+    ("sad because dog sick", None, "难过，因为狗病了", None),
+    ("cat black", None, "黑猫", None),
+    ("sun hot", None, "太阳很热", None),
+    ("weus read story", None, "我们读故事", None),
+    ("dad callonphone", None, "爸爸在打电话", None),
+    ("no not like", None, "不，不喜欢", None),
 ])
 
 # how a vocabulary key is written in ASL gloss (upper case)

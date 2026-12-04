@@ -1,22 +1,32 @@
 """Turn the live stream of recognised signs into sentences, without an LLM.
 
-The "language model" is the closed list of sentences in sentences.py. Every sign the server
-recognises comes with its top-5 candidates; the decoder aligns the signs seen so far with
-each sentence (a weighted edit distance, like a tiny speech-recognition decoder):
+Two rule-based layers:
 
-    match   sign i <-> sentence word j   cost -ln P_i(word), P from the sign's top-5
-    insert  an extra sign (a slip, a sign not in the sentence)          cost INS
-    delete  a sentence word that was not signed / not recognised        cost DEL
+1. Sentence templates (sentences.py): the sentences that DO something (lamp on / off,
+   time, place, weather) plus common phrases. Every sign comes with its top-5 candidates;
+   the decoder aligns the signs seen so far with each template (a weighted edit distance,
+   like a tiny speech-recognition decoder):
 
-so a sentence can still be found when one word was recognised as its second or third
-candidate, a stray sign slipped in, or (in long sentences) a word was skipped.
+       match   sign i <-> template word j   cost -ln P_i(word), P from the sign's top-5
+       insert  an extra sign                cost 1 + 4 P(top-1): only an unsure sign is
+                                            cheap to skip; a clear sign was meant
+       delete  a template word not signed   cost DEL
+
+   so a template is still found when a word was recognised as its 2nd or 3rd candidate, a
+   doubtful sign slipped in, or (in long templates) a word was skipped.
+
+2. Free sentences: anything else. A Viterbi search over each sign's top-5 picks the most
+   likely word sequence, scoring -ln P(candidate) plus a word-order plausibility from the
+   lexicon's categories (lexicon.py: VERB -> its kind of object, BODY -> OWIE, ...), and
+   translate.py turns the chosen gloss into English (YESTERDAY PIZZA -> Yesterday I ate pizza.).
 
 When a sentence is over:
-  - right away, when the signs match a whole sentence and no longer sentence could still
-    follow (LAMP ON -> done; MORNING waits, it may become MORNING SUN);
-  - after a pause of `gap` seconds with the hands down (MORNING + pause -> "Good morning!");
-  - when the next sign cannot continue the current sentence: the finished part is
-    committed and the new sign starts the next sentence.
+  - right away, when the signs match a whole multi-word action / question template and no
+    longer template could still follow (LAMP ON -> done; MORNING waits for MORNING SUN);
+  - after a pause of `gap` seconds with the hands down (everything else);
+  - when the next sign cannot continue a finished action template (NOW TIME | LAMP CLOSE);
+  - when an action template is signed right after a free sentence (DOG HUNGRY | LAMP ON);
+  - after `max_signs` signs.
 """
 
 from __future__ import annotations
@@ -24,7 +34,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-INS = 2.5            # cost of an extra sign (about a 8% candidate)
+from lexicon import LEX
+from translate import translate
+
+INS_BASE = 1.0       # cost of an extra sign: INS_BASE + INS_SLOPE * P(its top-1)
+INS_SLOPE = 4.0      #   (a 0.35 sign: 2.4; a clear 0.9 sign: 4.6, i.e. it was meant)
 DEL = 3.0            # cost of a sentence word that was not signed
 FLOOR = 0.005        # probability of a word that is not among a sign's top-5
 ACCEPT = 1.4         # mean cost per word to accept a sentence (~ mean probability 0.25)
@@ -41,13 +55,20 @@ class Sign:
 
     @classmethod
     def from_result(cls, r: dict, t: float) -> "Sign":
-        top = {c["word"]: float(c["prob"]) for c in r.get("top", []) if c.get("word")}
+        top: dict[str, float] = {}
+        for c in r.get("top", []):
+            if c.get("word"):
+                top[c["word"]] = max(top.get(c["word"], 0.0), float(c.get("prob", 0.0)))
         if r.get("word") and r["word"] not in top:
             top[r["word"]] = float(r.get("prob", 0.0))
         return cls(r.get("word") or "", float(r.get("prob", 0.0)), top, t)
 
     def cost(self, word: str) -> float:
         return -math.log(max(self.top.get(word, 0.0), FLOOR))
+
+    @property
+    def ins(self) -> float:
+        return INS_BASE + INS_SLOPE * min(max(self.prob, 0.0), 1.0)
 
 
 @dataclass
@@ -65,20 +86,102 @@ class Fit:
 
 @dataclass
 class Decision:
-    sentence: dict | None     # None: the signs matched no sentence
+    sentence: dict | None     # the template, or None for a free sentence / no sentence
     words: list[str]          # what was recognised (top-1 of each sign)
-    reason: str               # complete / gap / next / flush
+    reason: str               # complete / gap / next / max / flush
     cost: float | None = None
     mean: float | None = None
     signs: list[dict] = field(default_factory=list)
+    text: str | None = None   # the English sentence (None: nothing understood)
+    gloss: list[str] = field(default_factory=list)   # the words the sentence was made from
+
+    @property
+    def intent(self) -> str | None:
+        return self.sentence["intent"] if self.sentence else None
+
+    @property
+    def source(self) -> str | None:
+        return None if self.text is None else "template" if self.sentence else "grammar"
 
     def to_json(self) -> dict:
         s = self.sentence
-        return {"matched": s is not None, "sentence_id": s and s["id"], "text": s and s["text"],
-                "zh": s and s["zh"], "intent": s and s["intent"], "gloss": s and s["words"],
+        return {"matched": self.text is not None, "source": self.source, "text": self.text,
+                "intent": self.intent, "sentence_id": s and s["id"], "gloss": self.gloss,
                 "words": self.words, "reason": self.reason,
                 "mean_cost": None if self.mean is None else round(self.mean, 3),
                 "signs": self.signs}
+
+
+# --- word-order plausibility for free sentences (cost added per word pair; <0 = typical) -----
+
+OBJECT_OF = {"drink": {"DRINK"}, "read": {"MEDIA"}, "ride": {"VEHICLE", "ANIMAL"},
+             "go": {"PLACE", "OBJECT"}, "listen": {"MEDIA"}, "give": {"PERSON", "PRON", "ANIMAL"},
+             "callonphone": {"PERSON"}, "stay": {"PLACE"}, "open": {"OBJECT", "MEDIA"},
+             "close": {"OBJECT", "MEDIA"}, "clean": {"PLACE", "OBJECT", "BODY"},
+             "like": {"FOOD", "DRINK", "ANIMAL", "TOY", "PERSON", "MEDIA"},
+             "hate": {"FOOD", "DRINK", "ANIMAL", "TOY", "ACTIVITY"}, "see": {"PERSON", "ANIMAL", "WEATHER"},
+             "look": {"PERSON", "ANIMAL", "WEATHER", "OBJECT"}, "taste": {"FOOD", "DRINK"}}
+NOUNISH = {"PERSON", "ANIMAL", "FOOD", "DRINK", "TOY", "MEDIA", "VEHICLE", "CLOTHES", "BODY",
+           "PLACE", "ACTIVITY", "OBJECT", "WEATHER"}
+
+
+def plausibility(prev: str | None, word: str | None) -> float:
+    """How natural `word` is right after `prev` (None = sentence start / end)."""
+    if prev is None and word is None:
+        return 0.0
+    if word is None:                                  # sentence end
+        c = LEX[prev].cat
+        return {"PREP": 1.5, "CONJ": 2.0, "QUANT": 1.0, "MODAL": 0.3}.get(c, 0.0) \
+            if prev not in ("finish", "up", "down") else 0.0
+    w = LEX[word]
+    if prev is None:                                  # sentence start
+        return {"CONJ": 1.0, "PREP": 1.0}.get(w.cat, 0.0) if word not in ("if", "because") else 0.0
+    if prev == word:
+        return 2.0
+    p = LEX[prev]
+    if p.cat == w.cat and p.cat in ("QWORD", "NEG", "MODAL", "CONJ", "PREP", "PRON", "QUANT", "DEM"):
+        return 1.5
+    if w.cat == "INTERJ" and word not in ("please", "thankyou"):
+        return 0.8                                    # greetings come first
+    if p.cat == "VERB" and w.cat in NOUNISH | {"PRON"}:
+        want = OBJECT_OF.get(prev)
+        return -0.5 if want and w.cat in want else 0.6 if want else 0.0
+    if p.cat == "BODY" and word == "owie":
+        return -0.7
+    if p.cat in ("COLOR", "QUANT", "PREP") and w.cat in NOUNISH:
+        return -0.3
+    if p.cat == "PREP" and w.cat in ("VERB", "ADJ", "PREP", "CONJ"):
+        return 1.0
+    if p.cat in ("ADJ", "COLOR") and w.cat in ("ADJ", "COLOR"):
+        return 0.4
+    return 0.0
+
+
+MIN_CAND = 0.02     # candidates below this are not considered for free sentences
+
+
+def best_words(signs: list[Sign]) -> tuple[list[str], float, int]:
+    """Viterbi over the signs' candidates: (words, total cost, signs skipped).
+    Each sign is one of its top-5 words or skipped (cost sign.ins)."""
+    # state: last word (None at the start) -> (cost, words, skipped)
+    states: dict = {None: (0.0, [], 0)}
+    for sg in signs:
+        cands = {w: p for w, p in sg.top.items() if w in LEX and (p >= MIN_CAND or w == sg.word)}
+        nxt: dict = {}
+        for last, (c, ws, sk) in states.items():
+            k = (c + sg.ins, ws, sk + 1)                    # skip this sign
+            if last not in nxt or k[0] < nxt[last][0]:
+                nxt[last] = k
+            for w, p in cands.items():
+                cost = c - math.log(max(p, FLOOR)) + plausibility(last, w)
+                if w not in nxt or cost < nxt[w][0]:
+                    nxt[w] = (cost, ws + [w], sk)
+        states = nxt
+    best = min(((c + plausibility(last, None), ws, sk) for last, (c, ws, sk) in states.items() if ws),
+               key=lambda x: x[0], default=None)
+    if best is None:
+        return [], math.inf, len(signs)
+    return best[1], best[0], best[2]
 
 
 def _align(signs: list[Sign], words: list[str]) -> list[list[tuple]]:
@@ -90,9 +193,9 @@ def _align(signs: list[Sign], words: list[str]) -> list[list[tuple]]:
     for i in range(n + 1):
         for j in range(m + 1):
             best = D[i][j]
-            if i and D[i - 1][j][0] + INS < best[0]:
+            if i and D[i - 1][j][0] + signs[i - 1].ins < best[0]:
                 c, a, d = D[i - 1][j]
-                best = (c + INS, a + 1, d)
+                best = (c + signs[i - 1].ins, a + 1, d)
             if j and D[i][j - 1][0] + DEL < best[0]:
                 c, a, d = D[i][j - 1]
                 best = (c + DEL, a, d + 1)
@@ -116,6 +219,12 @@ def _ok(cost: float, ins: int, dels: int, used: int, final: bool = True) -> bool
     return mean <= ACCEPT
 
 
+def _acts(s: dict) -> bool:
+    """A template that does something (lamp / time / place / weather) and has 2+ words: it
+    may finish a sentence by itself, as soon as it is complete."""
+    return bool(s["intent"]) and len(s["words"]) >= 2
+
+
 class SentenceDecoder:
     def __init__(self, sentences: list[dict], gap: float = 2.5, max_signs: int = 8):
         self.sentences = sentences
@@ -125,7 +234,7 @@ class SentenceDecoder:
 
     # -- matching ------------------------------------------------------------------------
     def fits(self, signs: list[Sign]) -> tuple[list[Fit], list[Fit]]:
-        """(sentences the signs match completely, sentences they are the start of)."""
+        """(templates the signs match completely, templates they are the start of)."""
         full, prefix = [], []
         if not signs:
             return full, prefix
@@ -148,48 +257,79 @@ class SentenceDecoder:
         full.sort(key=lambda f: (f.mean, -len(f.sentence["words"])))
         return full, prefix
 
-    def _decision(self, fit: Fit | None, signs: list[Sign], reason: str) -> Decision:
-        return Decision(fit.sentence if fit else None, [s.word for s in signs], reason,
-                        fit.cost if fit else None, fit.mean if fit else None,
-                        [{"word": s.word, "prob": round(s.prob, 3)} for s in signs])
+    def _template(self, fit: Fit, signs: list[Sign], reason: str) -> Decision:
+        s = fit.sentence
+        return Decision(s, [x.word for x in signs], reason, fit.cost, fit.mean, self._signs(signs),
+                        text=s["text"], gloss=list(s["words"]))
+
+    @staticmethod
+    def _signs(signs: list[Sign]) -> list[dict]:
+        return [{"word": s.word, "prob": round(s.prob, 3)} for s in signs]
+
+    def free(self, signs: list[Sign], reason: str) -> Decision:
+        """No template: the most likely words, translated by the grammar."""
+        words, cost, skipped = best_words(signs)
+        used = len(words)
+        mean = cost / max(used + skipped, 1)
+        ok = used and (mean <= ACCEPT if used + skipped > 1 else mean <= ACCEPT_ONE) \
+            and skipped <= max(1, len(signs) // 3)
+        text = translate(words) if ok else ""
+        return Decision(None, [x.word for x in signs], reason, cost, mean, self._signs(signs),
+                        text=text or None, gloss=words if text else [])
+
+    def decide(self, signs: list[Sign], reason: str) -> Decision:
+        """The sentence is over: the best template, else a free sentence."""
+        full, _ = self.fits(signs)
+        for f in full:
+            # a template with an extra sign is fine for an action (LAMP [uh] PLEASE); a plain
+            # phrase with an extra word is a different sentence: let the grammar say it
+            if f.sentence["intent"] or (f.ins == 0 and f.dels == 0):
+                return self._template(f, signs, reason)
+        return self.free(signs, reason)
 
     # -- streaming -----------------------------------------------------------------------
     def add(self, result: dict, now: float) -> list[Decision]:
-        """A sign was recognised. Returns the sentences this completes (usually none)."""
+        """A sign was recognised. Returns the sentences this finishes (usually none)."""
         if not result.get("word"):
             return []
         sign = Sign.from_result(result, now)
         out: list[Decision] = []
         trial = self.signs + [sign]
         full, prefix = self.fits(trial)
-        if not full and not prefix:
-            # the new sign cannot continue this sentence: finish it, start a new one
-            leftover: list[Sign] = []
-            if self.signs:
-                done, _ = self.fits(self.signs)
-                if done:
-                    out.append(self._decision(done[0], self.signs, "next"))
-                else:
-                    leftover = self.signs
-            self.signs = []
-            full, prefix = self.fits([sign])
-            if not full and not prefix:     # reported together as one unmatched attempt
-                out.append(self._decision(None, leftover + [sign], "next"))
-                return out
-            if leftover:
-                out.append(self._decision(None, leftover, "next"))
-            trial = [sign]
-        self.signs = trial[-self.max_signs:]
+        if not full and not prefix and self.signs:
+            done, _ = self.fits(self.signs)
+            if done and _acts(done[0].sentence) and done[0].dels == 0:
+                # NOW TIME | LAMP: the finished action stands, the new sign starts the next one
+                out.append(self._template(done[0], self.signs, "next"))
+                self.signs = []
+                trial = [sign]
+                full, prefix = self.fits(trial)
+            else:
+                # an action template signed right after a free sentence: DOG HUNGRY | LAMP ON
+                for k in range(1, len(trial) - 1):
+                    tail_full, _ = self.fits(trial[k:])
+                    t = next((f for f in tail_full if _acts(f.sentence) and f.ins == 0 and f.dels == 0
+                              and [x.word for x in trial[k:]] == f.sentence["words"]), None)
+                    if t:
+                        out.append(self.decide(trial[:k], "next"))
+                        out.append(self._template(t, trial[k:], "complete"))
+                        self.signs = []
+                        return out
+        self.signs = trial
         if full:
             best = full[0]
             # a skipped word may still be signed (NIGHT NOT ... SEE), or a longer
-            # sentence may follow (MORNING ... SUN): then wait for the pause
+            # template may follow (MORNING ... SUN): then wait for the pause
             longer = [p for p in prefix if p.sentence is not best.sentence
                       and len(p.sentence["words"]) > len(best.sentence["words"])
                       and p.cost <= best.cost + 0.5]          # explains the signs as well
-            if best.dels == 0 and not longer:
-                out.append(self._decision(best, self.signs, "complete"))
+            if _acts(best.sentence) and best.dels == 0 and not longer:
+                out.append(self._template(best, self.signs, "complete"))
                 self.signs = []
+                return out
+        if len(self.signs) >= self.max_signs and not prefix:
+            out.append(self.decide(self.signs, "max"))
+            self.signs = []
         return out
 
     def tick(self, now: float, active: bool = False) -> Decision | None:
@@ -201,14 +341,17 @@ class SentenceDecoder:
     def flush(self, reason: str = "flush") -> Decision | None:
         if not self.signs:
             return None
-        full, _ = self.fits(self.signs)
-        d = self._decision(full[0] if full else None, self.signs, reason)
+        d = self.decide(self.signs, reason)
         self.signs = []
         return d
 
     @property
     def pending(self) -> list[str]:
         return [s.word for s in self.signs]
+
+    def preview(self) -> str:
+        """The sentence so far, as English (for the SIGNING... screen)."""
+        return translate(best_words(self.signs)[0]) if self.signs else ""
 
     def decode(self, words: list[str]) -> list[Decision]:
         """Typed words (tests, the /home/words endpoint): every word certain, then a pause."""

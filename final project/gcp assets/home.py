@@ -9,6 +9,9 @@ and receives the commands queued since its last poll:
 
 A page is drawn on the 128x64 OLED for `hold` seconds, then the next one:
     {"title": "TIME",                 inverted bar on top (16 chars)
+     "text": "Yesterday I ate pizza.",  a sentence: the ESP32 word-wraps it in the largest
+                                      font that fits (3x: 5 chars x 2 lines, 2x: 8 x 3,
+                                      1x: 16 x 6, then without the title, then scrolling)
      "big": "YES",                    one line at 2x size (8 chars), optional
      "clock": {"h":, "m":, "s":},     a live clock at 2x size instead of `big`, optional
      "lines": ["...", ...],           text, 16 chars per line (8 if "scale": 2)
@@ -45,12 +48,8 @@ LAMP_TITLES = {"on": "LIGHT ON", "off": "LIGHT OFF", "up": "BRIGHTER", "down": "
 
 
 def sentence_page(words: list[str], text: str, hold: float) -> dict:
-    """The sentence in 2x text when it fits in 3 lines of 8 characters, else small text."""
-    title = " ".join(gloss(w) for w in words)
-    big = wrap(ascii_only(text), 8)
-    if len(big) <= 3:
-        return {"title": title, "lines": big, "scale": 2, "hold": hold}
-    return {"title": title, "lines": wrap(ascii_only(text))[:6], "hold": hold}
+    """The sentence as "text": the ESP32 picks the font size that fits (screen.py)."""
+    return {"title": " ".join(gloss(w) for w in words), "text": ascii_only(text), "hold": hold}
 
 
 class Home:
@@ -86,11 +85,13 @@ class Home:
             dec = self._decoder(device)
             decisions = dec.add(result, time.time())
             pending = list(dec.pending)
+            preview = dec.preview() if pending else ""
         for d in decisions:
             self._decide(device, d)
         if pending:
+            signed = wrap(" ".join(gloss(w) for w in pending))
             self.push({"type": "screen", "pages": [{
-                "title": "SIGNING...", "lines": wrap(" ".join(gloss(w) for w in pending)) + ["", "(pause to end)"],
+                "title": "SIGNING...", "lines": signed[-2:] + ["-" * 16] + wrap(ascii_only(preview))[:3],
                 "hold": self.gap + 3}]})
 
     def flush(self, device: str):
@@ -141,16 +142,14 @@ class Home:
         with self.lock:
             self.history.append(item)
             self.last[device] = item
-        log.info("sentence %s: %s -> %s (%s)", device, " ".join(d.words),
-                 d.sentence and d.sentence["text"], d.reason)
-        s = d.sentence
-        if s is None:
+        log.info("sentence %s: %s -> %s (%s, %s)", device, " ".join(d.words), d.text, d.source, d.reason)
+        if d.text is None:
             self.push({"type": "screen", "pages": [{
                 "title": "?", "lines": ["Signed:"] + wrap(" ".join(gloss(w) for w in d.words))[:3]
-                + ["", "No sentence"], "hold": 5}]})
+                + ["", "Not understood"], "hold": 5}]})
             return item
-        intent = s["intent"] or ""
-        page = sentence_page(s["words"], s["text"], SENTENCE_HOLD if intent and not intent.startswith("lamp") else 8)
+        intent = d.intent or ""
+        page = sentence_page(d.gloss, d.text, SENTENCE_HOLD if intent and not intent.startswith("lamp") else 8)
         if intent.startswith("lamp:"):
             action = intent.split(":", 1)[1]
             self.push({"type": "lamp", "action": action})
@@ -158,7 +157,7 @@ class Home:
             self.push({"type": "screen", "pages": [page]})
         elif intent:
             self.push({"type": "screen", "pages": [
-                page, {"title": "LOOKING UP...", "lines": wrap(ascii_only(s["text"]))[:4],
+                page, {"title": "LOOKING UP...", "lines": wrap(ascii_only(d.text))[:4],
                        "hold": 10, "placeholder": True}]})
             self.pool.submit(self._answer, intent, ip or self._esp_ip())
         else:

@@ -27,7 +27,7 @@ def sign(word, prob=0.9, *others, t=0.0):
 
 
 def texts(decisions):
-    return [(d.sentence["text"] if d.sentence else None, d.reason) for d in decisions]
+    return [(d.text, d.reason) for d in decisions]
 
 
 # --- the sentence table ------------------------------------------------------------------
@@ -78,13 +78,15 @@ out = d.add(sign("rain", 0.8), 1.0)
 check("2nd candidate fixed by context (CAT->OUTSIDE RAIN)", texts(out) == [("Is it raining outside?", "complete")],
       str(texts(out)))
 
-# a stray sign inside a sentence
+# a doubtful stray sign inside a sentence is skipped; a clear one was meant
 d = SentenceDecoder(SENTENCES)
-out = []
-for w in ("lamp", "yes", "please"):
-    out += d.add(sign(w), 0.0)
+out = d.add(sign("lamp"), 0.0) + d.add(sign("yes", 0.3, ("no", 0.2)), 0.0) + d.add(sign("please"), 0.0)
 out += [d.flush()] if d.pending else []
-check("a stray sign is skipped (LAMP yes PLEASE)", texts(out)[-1][0] == "Light, please.", str(texts(out)))
+check("a doubtful stray sign is skipped (LAMP yes? PLEASE)", texts(out)[-1][0] == "Light, please.", str(texts(out)))
+d = SentenceDecoder(SENTENCES)
+out = d.add(sign("cat"), 0.0) + d.add(sign("sleep"), 1.0) + ([d.flush()] if d.pending else [])
+check("a clear extra sign is not skipped (CAT SLEEP is not the lamp's SLEEP)",
+      [(o.text, o.intent) for o in out] == [("The cat is sleeping.", None)], str(texts(out)))
 
 # a skipped word in a long sentence, finished by the pause
 d = SentenceDecoder(SENTENCES)
@@ -102,11 +104,37 @@ for w in ("now", "time", "lamp", "close"):
 check("two sentences back to back", texts(out) == [("What time is it now?", "complete"),
                                                    ("Turn off the light.", "complete")], str(texts(out)))
 
-# no sentence
+# no template: the grammar writes the sentence
 d = SentenceDecoder(SENTENCES)
 out = d.add(sign("dog"), 0.0) + d.add(sign("hungry"), 0.0) + ([d.flush()] if d.pending else [])
-check("unknown sentence -> no match", out and all(o.sentence is None for o in out) and
-      [w for o in out for w in o.words] == ["dog", "hungry"], str(texts(out)))
+check("no template -> grammar (DOG HUNGRY)", [(o.text, o.source) for o in out] ==
+      [("The dog is hungry.", "grammar")], str(texts(out)))
+for words, want in [("yesterday pizza", "Yesterday I ate pizza."),
+                    ("tomorrow pizza", "Tomorrow I want to eat pizza."),
+                    ("where mom", "Where is Mom?"),
+                    ("minemy hungry pizza", "I am hungry, I want to eat pizza."),
+                    ("weus go store", "We want to go to the store.")]:
+    got = texts(SentenceDecoder(SENTENCES).decode(words.split()))
+    check(f"grammar: {words.upper()}", got == [(want, "flush")], str(got))
+d = SentenceDecoder(SENTENCES)
+out = []
+for w in ("dog", "hungry", "lamp", "on"):
+    out += d.add(sign(w), 0.0)
+check("a free sentence, then an action (DOG HUNGRY | LAMP ON)",
+      [(o.text, o.intent) for o in out] == [("The dog is hungry.", None), ("Turn on the light.", "lamp:on")],
+      str(texts(out)))
+
+# context picks the candidate: DRINK + (milk 0.4 / mitten 0.45) -> milk
+d = SentenceDecoder(SENTENCES)
+d.add(sign("drink", 0.9), 0.0)
+d.add(sign("mitten", 0.45, ("milk", 0.4)), 1.0)
+out = d.flush()
+check("word order picks the 2nd candidate (DRINK MITTEN? -> MILK)", out.text == "I want to drink milk.", out.text)
+
+# a doubtful lone sign is not a sentence
+d = SentenceDecoder(SENTENCES)
+out = d.add(sign("dog", 0.3, ("cat", 0.25)), 0.0) + ([d.flush()] if d.pending else [])
+check("a doubtful lone sign -> nothing", [o.text for o in out] == [None], str(texts(out)))
 
 # one-word sentences need a confident sign
 d = SentenceDecoder(SENTENCES)
@@ -140,7 +168,7 @@ cmds = r.json["commands"]
 check("ESP32 gets lamp on + a screen", [x["type"] for x in cmds] == ["lamp", "screen"] and cmds[0]["action"] == "on",
       str(cmds))
 check("screen shows the sentence", cmds[1]["pages"][0]["title"] == "LIGHT ON" and
-      "Light," in cmds[1]["pages"][0]["lines"], str(cmds[1]))
+      cmds[1]["pages"][0]["text"] == "Light, please.", str(cmds[1]))
 seq = r.json["seq"]
 
 r = c.post("/home/words", json={"text": "outside rain"})
@@ -170,6 +198,11 @@ server.home.on_sign("pi-test", sign("close"))
 cmds = c.get("/home/poll", query_string={"after": seq}).json["commands"]
 check("live signs LAMP CLOSE -> lamp off", [x.get("action") for x in cmds if x["type"] == "lamp"] == ["off"]
       and cmds[0]["pages"][0]["title"] == "SIGNING...", str(cmds)[:300])
+r = c.post("/home/words", json={"text": "yesterday pizza"})
+cmds = c.get("/home/poll", query_string={"after": seq}).json["commands"]
+check("a free sentence goes to the OLED as text", r.json["decisions"][0]["source"] == "grammar" and
+      cmds[-1]["pages"][0] == {"title": "YESTERDAY PIZZA", "text": "Yesterday I ate pizza.", "hold": 8},
+      str(cmds[-1]))
 server.home.on_sign("mac-teach", sign("lamp"))
 check("teaching-mode clips are ignored", "mac-teach" not in server.home.state()["pending"])
 
