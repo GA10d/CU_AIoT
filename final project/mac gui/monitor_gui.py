@@ -1132,7 +1132,7 @@ class HandView(QWidget):
         qp.setPen(C_DIM)
         qp.setFont(font(9))
         qp.drawText(QRectF(8, self.height() - 18, self.width() - 16, 16), Qt.AlignRight,
-                    tr("拖动旋转 · 双击复位", "Drag to rotate · double-click to reset"))
+                    tr("拖动旋转 · 双击复位", "Drag: rotate · Dbl-click: reset"))
         qp.end()
 
 
@@ -1253,8 +1253,12 @@ class MainWindow(QMainWindow):
         self.reset_btn.clicked.connect(self._reset_sentence)
         QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self.mode == 0 and self._reset_sentence())
         self.reset_done.connect(self._reset_finished)
+        self.esp_label = QLabel("")             # is the ESP32 (lamp + OLED) polling?
+        self.esp_label.setTextFormat(Qt.RichText)
+        self.esp_label.setStyleSheet("font-size: 12px; padding: 0 4px;")
         srow = QHBoxLayout()
         srow.addWidget(self.sentence, 1)
+        srow.addWidget(self.esp_label)
         srow.addWidget(self.reset_btn)
         self.home_state: dict = {}
         left = QVBoxLayout()
@@ -1422,9 +1426,11 @@ class MainWindow(QMainWindow):
         pending = {d: w for d, w in (st.get("pending") or {}).items() if d not in HIDDEN_DEVICES}
         done = [x for x in st.get("sentences", []) if x.get("device") not in HIDDEN_DEVICES]
         esp = st.get("esp32") or []
-        dot = ("<span style='color:#5c5'>●</span>" if any(e.get("online") for e in esp)
-               else "<span style='color:#777'>●</span>")
-        tail = f"<span style='color:#888; font-size:12px'>&nbsp;&nbsp;{dot} ESP32</span>"
+        online = any(e.get("online") for e in esp)
+        self.esp_label.setText(f"<span style='color:{'#5c5' if online else '#777'}'>●</span> ESP32")
+        self.esp_label.setToolTip(tr("ESP32 在线（每 0.5 秒来取命令）", "ESP32 online (polls every 0.5 s)") if online
+                                  else tr("ESP32 不在线", "ESP32 offline"))
+        tail = ""
         if pending:
             dev, words = next(iter(pending.items()))
             preview = (st.get("preview") or {}).get(dev, "")
