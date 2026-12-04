@@ -3,3 +3,5 @@ numpy
 # Only for --extract local (keypoints computed on this device); not needed in the default
 # cloud mode. Needs 64-bit Python: Windows x64, macOS arm64, Linux x86_64 / aarch64.
 # mediapipe>=0.10.20
+# Only for --speak (read the words aloud). Also needs `aplay` on Linux: sudo apt install alsa-utils
+# piper-tts>=1.3
