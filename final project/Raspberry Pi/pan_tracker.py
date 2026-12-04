@@ -25,7 +25,7 @@ class PanTracker:
         self.sign = -1 if reverse else 1
         self.last_check = float("-inf")
         self.direction = 0
-        self.since = 0
+        self.status = "waiting for first frame"
         try:
             self.set_angle(90)
         except BaseException:
@@ -40,24 +40,34 @@ class PanTracker:
     def update(self, frame, now):
         if now - self.last_check < 0.2:
             return
-        if now - self.last_check > 0.6:
+        if now - self.last_check > 2:
             self.direction = 0
         self.last_check = now
         h, w = frame.shape[:2]
         small = cv2.resize(frame, (320, max(1, round(320 * h / w))), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        faces = self.detector.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(24, 24))
-        direction = 0
-        if len(faces) == 1:
-            x, _, width, _ = faces[0]
-            center = (x + width / 2) / gray.shape[1]
-            direction = 1 if center > 0.65 else -1 if center < 0.35 else 0
-        if direction != self.direction:
-            self.direction, self.since = direction, now
-        if direction and now - self.since >= 0.35:
+        gray = cv2.equalizeHist(gray)
+        faces = self.detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(20, 20))
+        if len(faces) != 1:
+            self.direction = 0
+            self.status = f"faces={len(faces)} hold"
+            return
+        x, _, width, _ = faces[0]
+        center = (x + width / 2) / gray.shape[1]
+        direction = 1 if center > 0.65 else -1 if center < 0.35 else 0
+        info = f"faces=1 x={center:.2f}"
+        previous, self.direction = self.direction, direction
+        if direction == 0:
+            self.status = f"{info} centered"
+        elif direction != previous:
+            self.status = f"{info} confirming"
+        else:
             target = max(65, min(115, self.angle + 2 * direction * self.sign))
-            if target != self.angle:
+            if target == self.angle:
+                self.status = f"{info} limit"
+            else:
                 self.set_angle(target)
+                self.status = f"{info} moving"
 
     def close(self):
         try:

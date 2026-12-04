@@ -316,9 +316,9 @@ def main():
                 hands = bool(np.isfinite(pts[468:489, 0]).any() or np.isfinite(pts[522:543, 0]).any())
 
             if tracker is not None:
-                status += f" | pan {tracker.angle} deg"
+                status += f" | pan {tracker.angle} deg | {tracker.status}"
             if args.no_preview:
-                if now - last_report > 5:
+                if now - last_report > (1 if tracker is not None else 5):
                     print(status + (f" | dropped {up.dropped}" if up.dropped else ""), flush=True)
                     if fps < 6:
                         print("  warning: below 6 fps; recognition gets noticeably worse", flush=True)
