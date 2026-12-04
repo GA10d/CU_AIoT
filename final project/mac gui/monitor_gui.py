@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QWidget)
 
 import popsign
+import teach_cache
 import skeleton as S
 from teach_sentences import ACTIONS, QUERIES, SENTENCES, action_icon, action_text, gloss, tag_tooltip
 
@@ -306,13 +307,20 @@ class TeachWorker(TestWorker):
     Prefers a clip the server recognises correctly (tries up to TEACH_TRIES signers), and
     falls back to the video alone when the server can't be reached."""
 
+    tries = TEACH_TRIES
+    use_local = True                      # prefetch_teach.py turns this off to refresh
+
     def _run(self) -> dict:
+        if self.use_local:                # preprocessed demonstration on disk: no network
+            local = teach_cache.load(self.word)
+            if local is not None:
+                return local
         try:                              # quick check, so a dead server costs 4 s, not 30
             self._json("/health", timeout=4)
         except OSError as e:
             return self._video_only(self._fetch_video(display_jpeg=True), f"{getattr(e, 'reason', e)}")
         tried = []
-        for _ in range(TEACH_TRIES):
+        for _ in range(self.tries):
             video = self._fetch_video(display_jpeg=True)
             try:
                 info = self._process(video)
@@ -320,11 +328,19 @@ class TeachWorker(TestWorker):
                 return self._video_only(video, f"{getattr(e, 'reason', e)}")
             info["correct"] = teach_correct(info)
             if info["correct"]:
+                self._store(info)
                 return info
             tried.append(info)
             self.avoid = info["signer"]
             self.progress.emit("服务器没认对这一段，换一个人的示范…")
         return tried[0]
+
+    def _store(self, info: dict):
+        """Keep a recognised demonstration on disk, so it plays at once next time."""
+        try:
+            teach_cache.save(info, popsign.CACHE / self.split / info["clip"]["name"])
+        except Exception as e:  # noqa: BLE001 - the demonstration still plays from memory
+            print(f"teach cache: could not store {self.word}: {e}", file=sys.stderr)
 
     def _video_only(self, video: dict, reason: str) -> dict:
         frames = [(t, None, NO_SEG, img) for t, img in zip(video["times"], video["images"])]
@@ -724,7 +740,8 @@ class TeachPage(QWidget):
             self.check.setText(f"服务器识别这段示范：<b style='color:{'#5c5' if ok else '#e66'}'>"
                                f"{text} {'✓' if ok else '✗'}</b>"
                                + ("" if ok else "<br><span style='color:#999'>换了几个人都没认对，仅供参考</span>"))
-        self.info.setText(f"示范者 {info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}")
+        self.info.setText(f"示范者 {info['signer']} · {info['split']} · {info['clip']['name'].split('/')[-1]}"
+                          + (" · 本地缓存" if info.get("local") else ""))
 
 
 # --------------------------------------------------------------------------------------
@@ -1551,7 +1568,8 @@ class MainWindow(QMainWindow):
         n = len(info["frames"])
         dur = info["frames"][-1][0] - info["frames"][0][0]
         page.status.setText(f"{gloss(info['word'])}：示范 {dur:.1f} 秒，{n} 帧，循环播放"
-                            + ("（没有骨骼：服务器连不上）" if info.get("offline") else ""))
+                            + ("（没有骨骼：服务器连不上）" if info.get("offline") else "")
+                            + ("（本地）" if info.get("local") else ""))
 
     def _teach_restart(self):
         if self.teach_play is not None:
