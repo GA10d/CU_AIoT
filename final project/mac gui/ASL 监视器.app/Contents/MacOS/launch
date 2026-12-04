@@ -1,0 +1,33 @@
+#!/bin/bash
+# One-click launcher for the ASL monitor GUI (double-click "ASL 监视器.app" in Finder).
+# Finds a Python that has PySide6 + numpy and starts monitor_gui.py from the folder this app sits in.
+
+SERVER="http://34.74.231.112:5000"      # GCP server; change here when the VM's external IP changes
+
+GUI_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+LOG="$HOME/Library/Logs/asl-monitor.log"
+
+fail() {
+    /usr/bin/osascript -e "display alert \"ASL 监视器启动失败\" message \"$1\" as critical" >/dev/null 2>&1
+    exit 1
+}
+
+[ -f "$GUI_DIR/monitor_gui.py" ] || fail "找不到 monitor_gui.py。这个 App 要放在 mac gui 文件夹里使用（可以把它拖到程序坞，生成的是快捷方式）。"
+
+# Finder starts apps with a minimal PATH, so look for the conda env directly, then the login shell's python3
+candidates=("$ASL_PYTHON")
+for base in /opt/anaconda3 /opt/miniconda3 /opt/homebrew/Caskroom/miniforge/base /opt/homebrew/anaconda3 \
+            "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/miniforge3" "$HOME/mambaforge" "$HOME/opt/anaconda3"; do
+    candidates+=("$base/envs/asl-demo/bin/python")
+done
+candidates+=("$(/bin/zsh -lc 'command -v python3' 2>/dev/null)" /opt/homebrew/bin/python3 /usr/local/bin/python3)
+
+PY=""
+for p in "${candidates[@]}"; do
+    if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import PySide6, numpy" >/dev/null 2>&1; then PY="$p"; break; fi
+done
+[ -n "$PY" ] || fail "没有找到装了 PySide6 的 Python。请在终端里运行：pip install -r \\\"$GUI_DIR/requirements.txt\\\"，或者用 conda 的 asl-demo 环境。"
+
+cd "$GUI_DIR" || exit 1
+echo "=== $(date '+%F %T') $PY monitor_gui.py $SERVER" >> "$LOG"
+exec "$PY" monitor_gui.py "$SERVER" >> "$LOG" 2>&1
