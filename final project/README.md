@@ -1,5 +1,9 @@
 # ASL Smart Home · ASL 手语智能家居
 
+**Demo video · 演示视频 (3:20)**: [▶ Watch on YouTube · 在 YouTube 观看](https://youtu.be/lUH5qgwO8WE)
+
+[![Demo video cover: Leo, an illustrated character, signs beside a lit lamp. Title: ASL Smart Home, a home that understands sign language](docs/demo_cover.jpg)](https://youtu.be/lUH5qgwO8WE)
+
 **[English](#english) · [中文](#中文)**
 
 Sign a sentence in American Sign Language to a Raspberry Pi camera. A cloud server recognises each sign, turns the signs into a natural English sentence, and acts on it:
@@ -13,10 +17,6 @@ Sign a sentence in American Sign Language to a Raspberry Pi camera. A cloud serv
 - Mac 上的监视器实时显示整个过程。
 
 ![Mac monitor, English UI: signing THANK-YOU BATH YES, the server's sentence so far is "Thank you! I want to take a bath."](docs/gui_live_en.png)
-
-**Demo video · 演示视频 (3:20)**: [▶ Watch on YouTube · 在 YouTube 观看](https://youtu.be/lUH5qgwO8WE)
-
-[![Demo video cover: Leo, an illustrated character, signs beside a lit lamp. Title: ASL Smart Home, a home that understands sign language](docs/demo_cover.jpg)](https://youtu.be/lUH5qgwO8WE)
 
 ---
 
