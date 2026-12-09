@@ -45,6 +45,9 @@ ESP32：../esp 32 ◀── 每 0.5 秒轮询 /home/poll：控灯（GPIO25）、
 - **一句话什么时候结束**：
   - 多个词的动作模板一旦完整、并且不可能再接成更长的模板，立即结束。例如 LAMP ON 马上开灯；MORNING 要等，因为后面可能接 SUN。
   - 手放下停 2.5 秒，结束这句话（`SENTENCE_GAP` 环境变量可以改）。普通句子都靠这个结束，所以能一直比下去：MY/I HUNGRY PIZZA → I am hungry, I want to eat pizza.
+  - 例外：如果已经比的词只是某个动作句的开头，自己又凑不成一句话（比如只比了 LAMP，后面应该接 PLEASE 或 ON），就等 6 秒（`SENTENCE_PREFIX_GAP`）。这样两个词之间放下手歇一下，也不会被拆成两句。
+  - 长得几乎一样的手势会合并概率：SLEEP / SLEEPY / NAP（模型常把一个 SLEEP 拆成 37% / 29% / 18%），合起来够 50% 就当作 SLEEP（`sentence_decoder.py` 的 `POOLS`）。
+  - 最高概率不到 5% 的手势当作噪声（两个手势之间手划过画面），匹配时几乎免费跳过；整句都是噪声就直接丢掉，OLED 不再显示 Not understood。
   - 动作模板完成后又比了接不上的手势：前一句先结束，例如 NOW TIME | LAMP CLOSE。
   - 普通句子后面紧接着一个动作模板，两句分开处理，例如 DOG HUNGRY | LAMP ON。
   - 最多 8 个手势一句。

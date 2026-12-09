@@ -15,6 +15,14 @@ Two rule-based layers:
    so a template is still found when a word was recognised as its 2nd or 3rd candidate, a
    doubtful sign slipped in, or (in long templates) a word was skipped.
 
+   Two refinements for live signing:
+   - near-identical signs pool their probability (SLEEP / SLEEPY / NAP): the model often
+     splits one sign between them (sleep 37%, sleepy 29%, nap 18%), and the sentence
+     means the same either way;
+   - noise signs (top-1 below NOISE_P: the hands passing through the frame between signs)
+     are skipped almost for free and do not count as extra signs. A sentence made only of
+     noise is dropped without a "not understood" screen.
+
 2. Free sentences: anything else. A Viterbi search over each sign's top-5 picks the most
    likely word sequence, scoring -ln P(candidate) plus a word-order plausibility from the
    lexicon's categories (lexicon.py: VERB -> its kind of object, BODY -> OWIE, ...), and
@@ -23,7 +31,9 @@ Two rule-based layers:
 When a sentence is over:
   - right away, when the signs match a whole multi-word action / question template and no
     longer template could still follow (LAMP ON -> done; MORNING waits for MORNING SUN);
-  - after a pause of `gap` seconds with the hands down (everything else);
+  - after a pause of `gap` seconds with the hands down (everything else), or of
+    `prefix_gap` seconds when the signs so far are only the start of an action sentence
+    and complete no sentence by themselves (LAMP ... PLEASE: people rest between signs);
   - when the next sign cannot continue a finished action template (NOW TIME | LAMP CLOSE);
   - when an action template is signed right after a free sentence (DOG HUNGRY | LAMP ON);
   - after `max_signs` signs.
@@ -44,6 +54,13 @@ FLOOR = 0.005        # probability of a word that is not among a sign's top-5
 ACCEPT = 1.4         # mean cost per word to accept a sentence (~ mean probability 0.25)
 ACCEPT_ONE = 0.7     # one-word sentences need a clear sign (probability >= 0.5), no extras
 MAX_INS = 1
+NOISE_P = 0.05       # a sign whose top-1 is below this is noise
+NOISE_INS = 0.05     # cost of skipping a noise sign (almost free)
+
+# signs the model confuses that mean the same in our sentences: matching one template word,
+# a sign counts the probability of the whole group
+POOLS = [{"sleep", "sleepy", "nap"}]
+POOL_OF = {w: frozenset(g) for g in POOLS for w in g}
 
 
 @dataclass
@@ -64,10 +81,17 @@ class Sign:
         return cls(r.get("word") or "", float(r.get("prob", 0.0)), top, t)
 
     def cost(self, word: str) -> float:
-        return -math.log(max(self.top.get(word, 0.0), FLOOR))
+        p = sum(self.top.get(w, 0.0) for w in POOL_OF.get(word, (word,)))
+        return -math.log(max(min(p, 1.0), FLOOR))
+
+    @property
+    def noise(self) -> bool:
+        return self.prob < NOISE_P
 
     @property
     def ins(self) -> float:
+        if self.noise:
+            return NOISE_INS
         return INS_BASE + INS_SLOPE * min(max(self.prob, 0.0), 1.0)
 
 
@@ -169,7 +193,7 @@ def best_words(signs: list[Sign]) -> tuple[list[str], float, int]:
         cands = {w: p for w, p in sg.top.items() if w in LEX and (p >= MIN_CAND or w == sg.word)}
         nxt: dict = {}
         for last, (c, ws, sk) in states.items():
-            k = (c + sg.ins, ws, sk + 1)                    # skip this sign
+            k = (c + sg.ins, ws, sk + (not sg.noise))       # skip this sign
             if last not in nxt or k[0] < nxt[last][0]:
                 nxt[last] = k
             for w, p in cands.items():
@@ -195,7 +219,7 @@ def _align(signs: list[Sign], words: list[str]) -> list[list[tuple]]:
             best = D[i][j]
             if i and D[i - 1][j][0] + signs[i - 1].ins < best[0]:
                 c, a, d = D[i - 1][j]
-                best = (c + signs[i - 1].ins, a + 1, d)
+                best = (c + signs[i - 1].ins, a + (not signs[i - 1].noise), d)
             if j and D[i][j - 1][0] + DEL < best[0]:
                 c, a, d = D[i][j - 1]
                 best = (c + DEL, a, d + 1)
@@ -226,11 +250,14 @@ def _acts(s: dict) -> bool:
 
 
 class SentenceDecoder:
-    def __init__(self, sentences: list[dict], gap: float = 2.5, max_signs: int = 8):
+    def __init__(self, sentences: list[dict], gap: float = 2.5, max_signs: int = 8,
+                 prefix_gap: float = 6.0):
         self.sentences = sentences
         self.gap = gap
+        self.prefix_gap = max(prefix_gap, gap)
         self.max_signs = max_signs
         self.signs: list[Sign] = []
+        self._wait_for: tuple | None = None   # (which signs, pause) cache for tick()
 
     # -- matching ------------------------------------------------------------------------
     def fits(self, signs: list[Sign]) -> tuple[list[Fit], list[Fit]]:
@@ -279,6 +306,8 @@ class SentenceDecoder:
 
     def decide(self, signs: list[Sign], reason: str) -> Decision:
         """The sentence is over: the best template, else a free sentence."""
+        if all(x.noise for x in signs):
+            return Decision(None, [x.word for x in signs], "noise", signs=self._signs(signs))
         full, _ = self.fits(signs)
         for f in full:
             # a template with an extra sign is fine for an action (LAMP [uh] PLEASE); a plain
@@ -332,9 +361,23 @@ class SentenceDecoder:
             self.signs = []
         return out
 
+    def pause_needed(self) -> float:
+        """Pause (s) that ends the sentence in progress: `prefix_gap` while the signs are
+        only the start of an action (LAMP -> LAMP PLEASE / LAMP ON) and complete no
+        sentence of their own, else `gap`."""
+        key = (len(self.signs), self.signs[-1].t, self.signs[-1].word) if self.signs else (0,)
+        if self._wait_for and self._wait_for[0] == key:
+            return self._wait_for[1]
+        full, prefix = self.fits(self.signs)
+        waiting = not full and any(p.sentence["intent"] for p in prefix)
+        pause = self.prefix_gap if waiting else self.gap
+        self._wait_for = (key, pause)
+        return pause
+
     def tick(self, now: float, active: bool = False) -> Decision | None:
         """Call regularly: ends the sentence after a pause with the hands down."""
-        if self.signs and not active and now - self.signs[-1].t >= self.gap:
+        if self.signs and not active and now - self.signs[-1].t >= self.gap \
+                and now - self.signs[-1].t >= self.pause_needed():
             return self.flush("gap")
         return None
 

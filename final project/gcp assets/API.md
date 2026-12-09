@@ -213,7 +213,7 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 - `intent` 的取值：`lamp:on`、`lamp:off`、`lamp:up`、`lamp:down`、`time`、`place`、`weather:rain_now`、`weather:rain_tomorrow`、`weather:snow_tomorrow`、`weather:hot`、`weather:sun`、`weather:cloud`、`weather:wet`；只显示句子的为 `null`。
 - `reason` 表示这句话为什么结束：
   - `complete`：已经是完整的一句话；
-  - `gap`：手放下停了 2.5 秒；
+  - `gap`：手放下停了 2.5 秒（已比的词只是动作句开头时是 6 秒）；
   - `next`：下一个手势接不上这句话；
   - `max`：已经比了 8 个手势；
   - `flush`：流结束了。
@@ -258,6 +258,7 @@ r = predict(landmarks, timestamps=ts, server="http://<VM IP>:5000", device="pi1"
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `SENTENCE_GAP` | 2.5 | 手放下停多少秒算一句话结束 |
+| `SENTENCE_PREFIX_GAP` | 6 | 已经比的词只是动作句的开头（比如只比了 LAMP）时，要停多少秒才结束 |
 | `HOME_IGNORE_DEVICES` | `mac-test,mac-teach` | 这些设备的手势不参与句子匹配（Mac 的测试模式和教学模式） |
 | `HOME_TOKEN` | 空 | 设置后，`/home/poll`、`/home/words`、`/home/command` 都要带上 `?token=...`；ESP32 的 `config.py` 里也要填同一个值 |
 | `HOME_LAT`、`HOME_LON`、`HOME_CITY`、`HOME_TZ` | 空 | 固定家的位置，不按 IP 查 |

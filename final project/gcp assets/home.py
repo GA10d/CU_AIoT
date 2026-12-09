@@ -38,6 +38,8 @@ from sentences import SENTENCES, gloss
 log = logging.getLogger("home")
 
 SENTENCE_GAP = float(os.environ.get("SENTENCE_GAP", 2.5))   # pause (s) that ends a sentence
+# ... when the signs so far only start an action sentence (LAMP -> LAMP PLEASE)
+SENTENCE_PREFIX_GAP = float(os.environ.get("SENTENCE_PREFIX_GAP", 6.0))
 # the Mac GUI's test / teaching clips are demonstrations, not someone at home
 IGNORE_DEVICES = set(filter(None, os.environ.get("HOME_IGNORE_DEVICES", "mac-test,mac-teach").split(",")))
 MAX_COMMANDS = 200
@@ -54,9 +56,11 @@ def sentence_page(words: list[str], text: str, hold: float) -> dict:
 
 class Home:
     def __init__(self, sentences: list[dict] = SENTENCES, gap: float = SENTENCE_GAP,
-                 is_active=None, answer=home_info.answer_screen):
+                 is_active=None, answer=home_info.answer_screen,
+                 prefix_gap: float = SENTENCE_PREFIX_GAP):
         self.sentences = sentences
         self.gap = gap
+        self.prefix_gap = prefix_gap
         self.is_active = is_active or (lambda device: False)
         self.answer = answer
         self.lock = threading.Lock()
@@ -73,7 +77,8 @@ class Home:
     def _decoder(self, device: str) -> SentenceDecoder:
         d = self.decoders.get(device)
         if d is None:
-            d = self.decoders[device] = SentenceDecoder(self.sentences, gap=self.gap)
+            d = self.decoders[device] = SentenceDecoder(self.sentences, gap=self.gap,
+                                                        prefix_gap=self.prefix_gap)
         return d
 
     def on_sign(self, device: str, result: dict):
@@ -86,13 +91,14 @@ class Home:
             decisions = dec.add(result, time.time())
             pending = list(dec.pending)
             preview = dec.preview() if pending else ""
+            hold = dec.pause_needed() + 3 if pending else 0
         for d in decisions:
             self._decide(device, d)
         if pending:
             signed = wrap(" ".join(gloss(w) for w in pending))
             self.push({"type": "screen", "pages": [{
                 "title": "SIGNING...", "lines": signed[-2:] + ["-" * 16] + wrap(ascii_only(preview))[:3],
-                "hold": self.gap + 3}]})
+                "hold": hold}]})
 
     def flush(self, device: str):
         """The device's stream ended: finish the sentence in progress."""
@@ -154,6 +160,9 @@ class Home:
     # -- sentences out -------------------------------------------------------------------
     def _decide(self, device: str, d: Decision, ip: str | None = None) -> dict:
         item = {"time": time.time(), "device": device, **d.to_json()}
+        if d.reason == "noise":   # only hands passing through between signs: say nothing
+            log.info("noise %s: %s (dropped)", device, " ".join(d.words))
+            return item
         with self.lock:
             self.history.append(item)
             self.last[device] = item

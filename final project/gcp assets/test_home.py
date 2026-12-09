@@ -73,6 +73,51 @@ d = SentenceDecoder(SENTENCES)
 d.add(sign("morning"), 0.0)
 check("MORNING SUN", texts(d.add(sign("sun"), 1.0)) == [("Morning, the sun is up.", "complete")])
 
+# a rest between the signs of an action (logged 2026-12-04 on pi1: STICKY? LAMP, ~5 s with the
+# hands down, PLEASE): LAMP alone means nothing yet, so the decoder waits longer than `gap`
+d = SentenceDecoder(SENTENCES, gap=2.5, prefix_gap=6.0)
+d.add(sign("sticky", 0.016), 6.0)
+d.add(sign("lamp", 0.878), 9.5)
+waited = [d.tick(9.5 + k * 0.2) for k in range(1, 23)]          # hands down until ~14.0
+check("LAMP waits through a 4.5 s rest", not any(waited) and d.pending == ["sticky", "lamp"])
+check("  (the hands go up for PLEASE: no decision)", d.tick(15.0, active=True) is None)
+out = d.add(sign("please", 0.508), 15.5)
+check("  then STICKY? LAMP PLEASE turns the light on", [(o.text, o.intent) for o in out]
+      == [("Light, please.", "lamp:on")], str(texts(out)))
+d = SentenceDecoder(SENTENCES, gap=2.5, prefix_gap=6.0)
+d.add(sign("lamp", 0.9), 0.0)
+check("  LAMP alone still ends after prefix_gap", d.tick(5.0) is None and d.tick(6.1) is not None)
+d = SentenceDecoder(SENTENCES, gap=2.5, prefix_gap=6.0)
+d.add(sign("dog"), 0.0)
+check("  other signs keep the short pause", d.tick(2.6) is not None)
+
+# SLEEP split between near-identical signs (logged 2026-12-04: sleep 37%, sleepy 29%, nap 18%)
+d = SentenceDecoder(SENTENCES)
+d.add(sign("sleep", 0.368, ("sleepy", 0.29), ("nap", 0.18), ("wolf", 0.02)), 0.0)
+out = d.tick(3.0)
+check("SLEEP / SLEEPY / NAP pool -> Time to sleep (lamp off)",
+      out is not None and (out.text, out.intent) == ("Time to sleep.", "lamp:off"), str(texts([out])))
+# ... and the noise signs around it (logged: jeans 1%, sleep 44%, vacuum 2%)
+d = SentenceDecoder(SENTENCES)
+d.add(sign("jeans", 0.01), 0.0)
+d.add(sign("sleep", 0.437, ("sleepy", 0.2), ("nap", 0.1)), 1.0)
+d.add(sign("vacuum", 0.018), 2.0)
+out = d.tick(5.0)
+check("  noise signs around it are skipped", out is not None and out.text == "Time to sleep.",
+      str(texts([out])))
+# a lone unsure SLEEP without its look-alikes is still not enough for a one-word sentence
+d = SentenceDecoder(SENTENCES)
+d.add(sign("sleep", 0.37, ("wolf", 0.2), ("pretty", 0.1)), 0.0)
+out = d.tick(3.0) or d.tick(7.0)        # (it may start SLEEPY GO BED: the longer pause)
+check("  an unsure SLEEP alone is still rejected", out is not None and out.text is None, str(texts([out])))
+# only noise: dropped quietly
+d = SentenceDecoder(SENTENCES)
+d.add(sign("beside", 0.029), 0.0)
+out = d.tick(3.0)
+check("only noise -> dropped (reason noise)", out is not None and out.reason == "noise" and out.text is None)
+check("pooled words do not change typed sentences",
+      texts(SentenceDecoder(SENTENCES).decode(["nap", "now"])) == [("Nap time now.", "complete")])
+
 # second candidate: OUTSIDE recognised as "cat", RAIN fine -> context fixes it
 d = SentenceDecoder(SENTENCES)
 d.add(sign("cat", 0.55, ("outside", 0.3), ("dog", 0.05)), 0.0)
@@ -140,7 +185,8 @@ check("a doubtful lone sign -> nothing", [o.text for o in out] == [None], str(te
 
 # one-word sentences need a confident sign
 d = SentenceDecoder(SENTENCES)
-out = d.add(sign("sleep", 0.3, ("sleepy", 0.25)), 0.0) + ([d.flush()] if d.pending else [])
+# (not SLEEPY as the runner-up: SLEEP / SLEEPY / NAP pool their probability)
+out = d.add(sign("sleep", 0.3, ("wolf", 0.25)), 0.0) + ([d.flush()] if d.pending else [])
 check("a doubtful one-word sentence is not accepted", len(out) == 1 and out[0].sentence is None, str(texts(out)))
 
 # --- Home + Flask endpoints ------------------------------------------------------------
