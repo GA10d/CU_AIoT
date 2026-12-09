@@ -84,7 +84,7 @@ class StreamUploader(threading.Thread):
         self.join(timeout)
         try:
             res = self._post(f"/stream/end?device={urllib.parse.quote(self.device)}", b"")
-            self._handle(res.get("results", []))
+            self._handle_results(res.get("results", []))
             self._handle_sentence(res.get("sentence"))
             return res.get("results", [])
         except (urllib.error.URLError, OSError, ValueError) as e:
@@ -145,10 +145,10 @@ class StreamUploader(threading.Thread):
         if seg.get("ends", 0) > self.seg.get("ends", 0) and seg.get("last_end"):
             self.events.append(("end", seg["last_end"]))   # hands went down (sign or not)
         self.seg = seg
-        self._handle(res.get("results", []))
+        self._handle_results(res.get("results", []))
         self._handle_sentence(res.get("sentence"))
 
-    def _handle(self, results: list[dict]):
+    def _handle_results(self, results: list[dict]):
         for r in results:
             self.results.append(r)
             if self.on_result:
